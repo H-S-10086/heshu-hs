@@ -87,7 +87,7 @@ Remove-Item "$env:LOCALAPPDATA\HeShuHS\config.json"
 
 1. **立即停止使用该磁盘**（避免覆盖）；
 2. 检查微信自带「备份与恢复」是否能找回；
-3. 导出日志 + 清理清单，按 [SECURITY.md](../SECURITY.md) 报告（这属于 P0 缺陷）。
+3. 导出日志 + 清理清单，按 [SECURITY.md](https://github.com/H-S-10086/heshu-hs/blob/main/SECURITY.md) 报告（这属于 P0 缺陷）。
 
 ### 2.5 撤销上次清理失败
 
@@ -251,5 +251,5 @@ Remove-Item "$env:LOCALAPPDATA\HeShuHS" -Recurse -Force
 - [ ] 截图（隐去 token / 二维码 / 真实路径）
 
 - 普通 Bug → [Bug 模板](https://github.com/H-S-10086/heshu-hs/issues/new?template=bug_report.yml)
-- 安全漏洞 → [SECURITY.md](../SECURITY.md)（**不要**公开提 Issue）
+- 安全漏洞 → [SECURITY.md](https://github.com/H-S-10086/heshu-hs/blob/main/SECURITY.md)（**不要**公开提 Issue）
 - 使用疑问 → [常见问题](faq.md)

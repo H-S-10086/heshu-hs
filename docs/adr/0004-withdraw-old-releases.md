@@ -2,7 +2,7 @@
 
 - 状态：已接受
 - 日期：2026-12-02
-- 相关：[GOVERNANCE.md](../../GOVERNANCE.md)、[TRADEMARK.md](../../TRADEMARK.md)、[SECURITY.md](../../SECURITY.md)
+- 相关：[GOVERNANCE.md](https://github.com/H-S-10086/heshu-hs/blob/main/GOVERNANCE.md)、[TRADEMARK.md](https://github.com/H-S-10086/heshu-hs/blob/main/TRADEMARK.md)、[SECURITY.md](https://github.com/H-S-10086/heshu-hs/blob/main/SECURITY.md)
 
 ## 背景
 

@@ -252,4 +252,4 @@
 5. `tools/release.py` + `.github/workflows/` —— 发布链路是否可复现、是否泄露密钥。
 6. `PRIVACY.md` 的每条声明 → `grep` 验证（例如"零遥测"应无任何上报调用）。
 
-发现不符请按 [SECURITY.md](../SECURITY.md) 私密报告。
+发现不符请按 [SECURITY.md](https://github.com/H-S-10086/heshu-hs/blob/main/SECURITY.md) 私密报告。

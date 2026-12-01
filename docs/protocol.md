@@ -1,6 +1,6 @@
 # 协议
 
-本文是**实现者视角**的协议摘要。逐字契约以 [PROTOCOL_V2_SPEC.md](../PROTOCOL_V2_SPEC.md) 为准；
+本文是**实现者视角**的协议摘要。逐字契约以 [PROTOCOL_V2_SPEC.md](https://github.com/H-S-10086/heshu-hs/blob/main/PROTOCOL_V2_SPEC.md) 为准；
 本文负责讲清"为什么这样设计、怎么扩展、哪些地方容易写错"。
 
 > 协议版本：**v2**（3.0 PC 与 3.0 Android 共同实现）。
@@ -19,7 +19,7 @@
 
 **为什么 UDP 不加密**：发现消息需要在双方还不共享密钥时广播（首次配对前）。
 所以只放设备名与 IP，且带 HMAC 防篡改（密钥 `u` 是每安装持久的，随二维码分发）。
-隐私影响已在 [PRIVACY.md](../PRIVACY.md) 披露。
+隐私影响已在 [PRIVACY.md](https://github.com/H-S-10086/heshu-hs/blob/main/PRIVACY.md) 披露。
 
 ---
 

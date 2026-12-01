@@ -9,7 +9,7 @@
 > `hs_log`、`hs_netguard`、`hs_undo`、`hs_impact`、`hs_trust`、
 > `hs_ed25519`、`hs_rules_market`、`hs_protocol`、`hs_config`、`hs_atomic`、
 > `hs_clipboard`、`hs_notify`、`hs_theme`、`hs_i18n`、`hs_tray`、`hs_hotkey`
-> 均已实现并有回归测试。后续路线见 [ROADMAP](../ROADMAP.md)。
+> 均已实现并有回归测试。后续路线见 [ROADMAP](https://github.com/H-S-10086/heshu-hs/blob/main/ROADMAP.md)。
 
 ---
 

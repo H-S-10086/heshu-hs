@@ -118,7 +118,7 @@ $env:HESHU_QUARANTINE = "1"
 隔离区位置：`%LOCALAPPDATA%\HeShuHS\quarantine\<会话ID>\`。
 还原入口：扫描页「撤销上次清理」，或调用 `hs_safety.restore_last()`。
 隔离区的**自动过期（默认 7 天 / 20 GB 配额）由 `hs_undo` 负责**，该模块正在落地
-（见 [路线图](../ROADMAP.md)）。在自动清理生效前，隔离区会持续占用磁盘，
+（见 [路线图](https://github.com/H-S-10086/heshu-hs/blob/main/ROADMAP.md)）。在自动清理生效前，隔离区会持续占用磁盘，
 请在设置页「隔离区 → 清空」手动释放。
 
 > 建议：清理重要目录（如 `Downloads`）前先开隔离区；清系统缓存时不必开，
@@ -291,4 +291,4 @@ $env:HESHU_QUARANTINE = "1"
 - token、剪贴板与通知正文按首尾各 8 字符脱敏。
 - 「导出日志」会打包成 zip，**导出内容由你决定是否提供**。
 - 提 Bug 用 [Bug 模板](https://github.com/H-S-10086/heshu-hs/issues/new?template=bug_report.yml)，
-  附上导出日志与版本号；安全问题走 [SECURITY.md](../SECURITY.md)，不要发公开 Issue。
+  附上导出日志与版本号；安全问题走 [SECURITY.md](https://github.com/H-S-10086/heshu-hs/blob/main/SECURITY.md)，不要发公开 Issue。

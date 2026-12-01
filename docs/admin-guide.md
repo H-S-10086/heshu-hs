@@ -165,7 +165,7 @@ reg delete "HKCU\Software\Classes\*\shell\HeShuSendToPhone" /f     # 右键菜�
 | 2.2.x | 维护 | 同上 |
 | 2.1.x 及更早 | EOL | 不再修复 |
 
-发版节奏为每 6 周一个 stable（见 [GOVERNANCE.md](../GOVERNANCE.md)）。
+发版节奏为每 6 周一个 stable（见 [GOVERNANCE.md](https://github.com/H-S-10086/heshu-hs/blob/main/GOVERNANCE.md)）。
 企业环境建议跟随 stable，并在内部测试 1–2 周后再推送。
 
 ---

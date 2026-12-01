@@ -3,7 +3,7 @@
 - 状态：**已接受**
 - 日期：2026-11-30
 - 决策者：@H-S-10086（BDFL）
-- 相关：[README 的"为什么开源"](../../README.md#为什么开源)、[TRADEMARK.md](../../TRADEMARK.md)、[GOVERNANCE.md](../../GOVERNANCE.md)
+- 相关：[README 的"为什么开源"](https://github.com/H-S-10086/heshu-hs/blob/main/README.md#为什么开源)、[TRADEMARK.md](https://github.com/H-S-10086/heshu-hs/blob/main/TRADEMARK.md)、[GOVERNANCE.md](https://github.com/H-S-10086/heshu-hs/blob/main/GOVERNANCE.md)
 
 ---
 

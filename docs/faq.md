@@ -12,13 +12,13 @@
 
 如果你的需求是"规则库最全、什么都能清"，CCleaner 更成熟；如果你需要"弹窗拦截 + 驱动管理 +
 软件管家"，360 更全。合枢 HS 的差异化是：**开源可审计、零遥测、清理可解释可撤销、
-手机协同不经过云端**。详见 [README 的对比表](../README.md#和-ccleaner--360-有什么不同)。
+手机协同不经过云端**。详见 [README 的对比表](https://github.com/H-S-10086/heshu-hs/blob/main/README.md#和-ccleaner--360-有什么不同)。
 
 ### 会不会哪天突然加广告 / 卖会员？
 
 治理文件把这条钉死了：无广告、无捆绑、不卖数据、安全功能不付费是**产品约束**，
 修改需要走 L3 级治理变更（维护者一致同意 + 公示 14 天），见
-[GOVERNANCE.md](../GOVERNANCE.md)。
+[GOVERNANCE.md](https://github.com/H-S-10086/heshu-hs/blob/main/GOVERNANCE.md)。
 更硬的保障是 Apache-2.0：如果维护者违约，社区可以合法分叉。
 
 ---
@@ -78,7 +78,7 @@ grep -rn "telemetry\|analytics\|sentry\|bugsnag" --include=*.py .
 # 应无命中
 ```
 
-没有任何上报端点，没有账号，没有云端。详见 [PRIVACY.md](../PRIVACY.md)。
+没有任何上报端点，没有账号，没有云端。详见 [PRIVACY.md](https://github.com/H-S-10086/heshu-hs/blob/main/PRIVACY.md)。
 
 ### 那"崩溃日志"会传给你们吗？
 
@@ -173,7 +173,7 @@ Windows 的蓝牙 SDP 记录只存在于当前进程。关蓝牙、拔适配器�
 
 可以。Apache-2.0 允许商业使用、修改、分发（含闭源分发），条件是保留许可证与版权声明、
 标注修改。但**商标不在授权范围内**——你必须换名换图标，
-见 [TRADEMARK.md](../TRADEMARK.md)。
+见 [TRADEMARK.md](https://github.com/H-S-10086/heshu-hs/blob/main/TRADEMARK.md)。
 
 ### 企业版是"阉割开源版"吗？
 
@@ -184,8 +184,8 @@ Windows 的蓝牙 SDP 记录只存在于当前进程。关蓝牙、拔适配器�
 ### 怎么参与？
 
 不需要会写代码：报 Bug、提需求、写规则、补文档、做翻译都有价值。
-代码贡献看 [CONTRIBUTING.md](../CONTRIBUTING.md)，
-治理规则看 [GOVERNANCE.md](../GOVERNANCE.md)。
+代码贡献看 [CONTRIBUTING.md](https://github.com/H-S-10086/heshu-hs/blob/main/CONTRIBUTING.md)，
+治理规则看 [GOVERNANCE.md](https://github.com/H-S-10086/heshu-hs/blob/main/GOVERNANCE.md)。
 
 ---
 
@@ -216,6 +216,6 @@ Windows 的蓝牙 SDP 记录只存在于当前进程。关蓝牙、拔适配器�
 
 - 普通 Bug → [Bug 模板](https://github.com/H-S-10086/heshu-hs/issues/new?template=bug_report.yml)
 - 功能建议 → [功能模板](https://github.com/H-S-10086/heshu-hs/issues/new?template=feature_request.yml)
-- 安全漏洞 → [SECURITY.md](../SECURITY.md)（**不要**公开提 Issue）
+- 安全漏洞 → [SECURITY.md](https://github.com/H-S-10086/heshu-hs/blob/main/SECURITY.md)（**不要**公开提 Issue）
 
 提之前先看 [故障排查](troubleshooting.md)，能省一轮来回。

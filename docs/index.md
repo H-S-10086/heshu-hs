@@ -23,9 +23,9 @@
 | 你的身份 | 建议路径 | 预计耗时 |
 | --- | --- | --- |
 | 第一次用 | [用户手册](user-guide.md) → [常见问题](faq.md) | 15 分钟 |
-| 装到公司电脑 | [管理员手册](admin-guide.md) → [隐私政策](../PRIVACY.md) | 20 分钟 |
+| 装到公司电脑 | [管理员手册](admin-guide.md) → [隐私政策](https://github.com/H-S-10086/heshu-hs/blob/main/PRIVACY.md) | 20 分钟 |
 | 想审计代码 | [架构](architecture.md) → [威胁模型](threat-model.md) → [ADR-0002](adr/0002-custom-crypto.md) | 40 分钟 |
-| 想接协议 | [协议](protocol.md) → [PROTOCOL_V2_SPEC](../PROTOCOL_V2_SPEC.md) | 30 分钟 |
+| 想接协议 | [协议](protocol.md) → [PROTOCOL_V2_SPEC](https://github.com/H-S-10086/heshu-hs/blob/main/PROTOCOL_V2_SPEC.md) | 30 分钟 |
 | 想写规则 | [规则格式](rules-format.md) | 10 分钟 |
 | 想写插件 | [RFC-0001 插件 API](https://github.com/H-S-10086/heshu-hs/blob/main/rfcs/0001-plugin-api.md)（提案，未实现） | 20 分钟 |
 | 出问题了 | [故障排查](troubleshooting.md) | 按需 |
