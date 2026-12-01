@@ -62,7 +62,13 @@ jobs:
         run: python -m PyInstaller "合枢HS.spec" --noconfirm
 
       - name: 构建 Android APK
-        run: python android/build_apk.py --clean
+        shell: pwsh
+        run: |
+          python android/build_apk.py --clean 2>&1 | Tee-Object -FilePath apk-build.log
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content apk-build.log -Tail 40 | ForEach-Object { Write-Host "::error::$_" }
+            exit 1
+          }
 
       - name: 安装 Inno Setup 6
         run: choco install innosetup -y --no-progress

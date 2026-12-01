@@ -332,6 +332,10 @@ def build():
 
     # ---- 7. 签名 ----
     log("[7/8] apksigner 签名 ...")
+    # apksigner 是 JVM 程序：非中文系统上 JVM 的文件名编码（sun.jnu.encoding）
+    # 表示不了中文路径，直接输出到「合枢HS.apk」会报 "Bad pathname"。
+    # 因此先写 ASCII 临时文件，最后再用 Python（Unicode API）改名。
+    signed = os.path.join(BUILD_DIR, "signed.apk")
     run([APKSIGNER, "sign",
          "--ks", KEYSTORE,
          "--ks-pass", "pass:" + KS_PASS,
@@ -343,18 +347,19 @@ def build():
          "--v1-signing-enabled", "true",
          "--v2-signing-enabled", "true",
          "--v3-signing-enabled", "true",
-         "--out", OUT_APK,
+         "--out", signed,
          aligned])
 
     # ---- 8. 校验 ----
     log("[8/8] 校验签名 ...")
-    out, err, rc = run([APKSIGNER, "verify", "--verbose", OUT_APK], allow_fail=True)
+    out, err, rc = run([APKSIGNER, "verify", "--verbose", signed], allow_fail=True)
     if rc != 0:
         log("  签名校验失败:\n" + (err or out)[-1500:])
         raise SystemExit(1)
     for line in (out or "").splitlines():
         if any(k in line for k in ("Verifies", "v1", "v2", "v3", "Number of signers")):
             log("    " + line.strip())
+    os.replace(signed, OUT_APK)
 
     size_mb = os.path.getsize(OUT_APK) / (1024.0 * 1024.0)
     log("")
