@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""bench/bench_scan.py -- 合枢 HS 3.0 采集型性能基准（标准库，可执行）。
+"""tools/bench_scan.py -- 合枢 HS 3.0 采集型性能基准（标准库，可执行）。
 
 用法::
 
-    python bench/bench_scan.py                # 默认 2000 文件 / 200 目录
-    python bench/bench_scan.py --files 5000 --dirs 400
-    python bench/bench_scan.py > bench.json   # JSON 只写 stdout
+    python tools/bench_scan.py                # 默认 2000 文件 / 200 目录
+    python tools/bench_scan.py --files 5000 --dirs 400
+    python tools/bench_scan.py > bench.json   # JSON 只写 stdout
 
 设计
 ----

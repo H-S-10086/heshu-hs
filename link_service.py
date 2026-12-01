@@ -41,6 +41,7 @@ from ws_server import WebSocketHub, WebSocketSession, OP_TEXT, OP_BINARY
 # ==================== 协议常量 ====================
 
 DISCOVERY_PORT = 47777
+# UDP 发现魔数沿用旧值，仅为兼容既有客户端；新代码不应再依赖字符串里的品牌含义。
 MAGIC_DISCOVER = "CMLINK_DISCOVER"
 MAGIC_OFFER = "CMLINK_OFFER"
 MAGIC_ANNOUNCE = "CMLINK_ANNOUNCE"
@@ -48,7 +49,7 @@ MAGIC_CONNECT_REQ = "CMLINK_CONNECT_REQ"
 MAGIC_CONNECT_ACCEPT = "CMLINK_CONNECT_ACCEPT"
 MAGIC_CONNECT_DENY = "CMLINK_CONNECT_DENY"
 MAGIC_CONNECT_TOKEN = "CMLINK_CONNECT_TOKEN"
-PROTOCOL_VERSION = 1
+LINK_PROTOCOL_VERSION = 2
 
 # 手机广播的有效期：超过这个时间没收到新广播就当作离线
 PHONE_TTL = 12.0
@@ -221,7 +222,7 @@ class DiscoveryResponder:
             try:
                 reply = self.get_info()
                 reply["magic"] = MAGIC_OFFER
-                reply["v"] = PROTOCOL_VERSION
+                reply["v"] = LINK_PROTOCOL_VERSION
                 if self.udp_secret:
                     reply = hs_crypto.udp_sign(reply, self.udp_secret)
                 payload = json.dumps(reply, ensure_ascii=False).encode("utf-8")
@@ -1175,7 +1176,7 @@ class LinkService:
                     pending.get("device") or "手机", ip)
                 sent = self.discovery.send({
                     "magic": MAGIC_CONNECT_ACCEPT,
-                    "v": PROTOCOL_VERSION,
+                    "v": LINK_PROTOCOL_VERSION,
                     "reqId": req_id,
                     "grant_code": grant_code,
                     "port": self._http_port(),
@@ -1223,7 +1224,7 @@ class LinkService:
         req_id = uuid.uuid4().hex          # 128 bit，取代可嗅探的 64 bit 随机串
         ok = self.discovery.send({
             "magic": MAGIC_CONNECT_REQ,
-            "v": PROTOCOL_VERSION,
+            "v": LINK_PROTOCOL_VERSION,
             "reqId": req_id,
             "from": "pc",
             "id": self.device_id,
@@ -1268,7 +1269,7 @@ class LinkService:
         addr = (str(info.get("addr")), int(info.get("sport") or DISCOVERY_PORT))
         if not allow:
             self.discovery.send({
-                "magic": MAGIC_CONNECT_DENY, "v": PROTOCOL_VERSION,
+                "magic": MAGIC_CONNECT_DENY, "v": LINK_PROTOCOL_VERSION,
                 "reqId": req_id, "reason": "电脑端拒绝了连接",
             }, addr)
             self._push_connect_event("已拒绝「%s」的连接请求"
@@ -1278,7 +1279,7 @@ class LinkService:
         grant_code = self.pairing.make_grant_code(
             info.get("device") or "手机", str(info.get("addr") or ""))
         ok = self.discovery.send({
-            "magic": MAGIC_CONNECT_ACCEPT, "v": PROTOCOL_VERSION,
+            "magic": MAGIC_CONNECT_ACCEPT, "v": LINK_PROTOCOL_VERSION,
             "reqId": req_id, "grant_code": grant_code,
             "port": self._http_port(), "name": self.pc_name,
             "id": self.device_id,

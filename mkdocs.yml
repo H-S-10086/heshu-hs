@@ -37,13 +37,14 @@ nav:
   - 威胁模型: threat-model.md
   - 协议: protocol.md
   - 规则格式: rules-format.md
-  - 插件 API: plugin-api.md
+  - 插件 API（提案）: https://github.com/H-S-10086/heshu-hs/blob/main/rfcs/0001-plugin-api.md
   - 故障排查: troubleshooting.md
   - 常见问题: faq.md
   - 架构决策:
       - 总览: adr/index.md
       - "ADR-0001 开源许可证": adr/0001-open-source-license.md
       - "ADR-0002 自研加密": adr/0002-custom-crypto.md
+      - "ADR-0004 下架旧版本": adr/0004-withdraw-old-releases.md
   - 路线图: https://github.com/H-S-10086/heshu-hs/blob/main/ROADMAP.md
   - 治理: https://github.com/H-S-10086/heshu-hs/blob/main/GOVERNANCE.md
   - 隐私: https://github.com/H-S-10086/heshu-hs/blob/main/PRIVACY.md

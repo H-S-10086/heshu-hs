@@ -5,7 +5,6 @@ branch = False
 source = .
 omit =
     tests/*
-    bench/*
     tools/*
     android/*
     setup.py

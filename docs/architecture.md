@@ -127,7 +127,8 @@ tkinter 不是线程安全的，所有控件操作只能在主线程。
 
 | 模块 | 职责 |
 | --- | --- |
-| `hs_crypto.py` | HMAC-SHA256 CTR 流加密 + 16B tag（Encrypt-then-MAC）；请求签名；UDP MAC |
+| `hs_crypto.py` | HMAC-SHA256 CTR 流加密 + 16B tag（Encrypt-then-MAC）；每连接 HKDF 派生；请求签名；UDP MAC |
+| `hs_dpapi.py` | Windows DPAPI 封装：配对 token / 会话密钥加密落盘 |
 | `hs_log.py` | 日志落盘、滚动、脱敏（token/剪贴板/通知首尾各 8 字符）、导出 |
 | `hs_atomic.py`（3.x） | 原子写：同目录临时文件 + flush + fsync + `os.replace` |
 | `hs_config.py`（3.x） | 配置读写、schema 迁移、默认值 |
@@ -291,7 +292,7 @@ android/
 | --- | --- | --- |
 | 清理规则 | `rules/*.json` 声明式，见 [规则格式](rules-format.md) | 稳定（schema 1） |
 | 规则包 | Ed25519 签名 + 静态分析 + dry-run | 3.x |
-| 插件 | 进程内、权限声明，见 [插件 API](plugin-api.md) | 实验性（0.1） |
+| 插件 | 进程内、权限声明，见 [RFC-0001](https://github.com/H-S-10086/heshu-hs/blob/main/rfcs/0001-plugin-api.md) | 提案（未实现） |
 | 协议扩展 | 新增消息类型，未知类型忽略而非报错 | 向后兼容 |
 
 ---

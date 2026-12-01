@@ -54,7 +54,7 @@ python -m unittest discover -s tests -v
 - [ ] 安装界面中英文案完整（`[CustomMessages]` 两种语言都有）
 - [ ] 编译机存在 `ChineseSimplified.isl`（Inno 官方包不含，需放
       `编译器\Languages\` 或 `installer\Languages\`）；缺失时界面会回落为纯英文并打印编译期提示
-- [ ] 截图/GIF 已按 `docs/assets/README.md` 打码（无真实用户名、路径、二维码、token）
+- [ ] 截图/GIF（如有）已打码：无真实用户名、路径、二维码、token
 
 ---
 

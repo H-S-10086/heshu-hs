@@ -53,12 +53,12 @@ REQUIRED_DOCS = (
     "threat-model.md",
     "protocol.md",
     "rules-format.md",
-    "plugin-api.md",
     "troubleshooting.md",
     "faq.md",
     os.path.join("adr", "index.md"),
     os.path.join("adr", "0001-open-source-license.md"),
     os.path.join("adr", "0002-custom-crypto.md"),
+    os.path.join("adr", "0004-withdraw-old-releases.md"),
 )
 
 # 对外文案必须能点到的治理文件

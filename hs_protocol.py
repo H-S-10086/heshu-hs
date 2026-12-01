@@ -552,8 +552,9 @@ def build_schema():
     schema = {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "$id": "https://heshu.local/protocol/v3.schema.json",
-        "title": "HeShu HS link protocol v3",
-        "description": "WS/HTTP message contract for HeShu HS 3.0. "
+        "title": "HeShu HS 3.x message extensions (over link protocol v2)",
+        "description": "WS/HTTP message contract for the 3.x extension layer carried over "
+                       "link protocol v2. 'v' is optional; when present it must be 3. "
                        "Unknown fields are allowed (additionalProperties).",
         "definitions": defs,
         "type": "object",

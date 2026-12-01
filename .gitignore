@@ -44,6 +44,9 @@ desktop.ini
 .vscode/
 *.swp
 
+# ===== 文档站构建 =====
+site/
+
 # ===== 本地数据 / 日志 =====
 *.log
 *.tmp

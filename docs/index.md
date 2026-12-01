@@ -27,7 +27,7 @@
 | 想审计代码 | [架构](architecture.md) → [威胁模型](threat-model.md) → [ADR-0002](adr/0002-custom-crypto.md) | 40 分钟 |
 | 想接协议 | [协议](protocol.md) → [PROTOCOL_V2_SPEC](../PROTOCOL_V2_SPEC.md) | 30 分钟 |
 | 想写规则 | [规则格式](rules-format.md) | 10 分钟 |
-| 想写插件 | [插件 API](plugin-api.md)（实验性） | 20 分钟 |
+| 想写插件 | [RFC-0001 插件 API](https://github.com/H-S-10086/heshu-hs/blob/main/rfcs/0001-plugin-api.md)（提案，未实现） | 20 分钟 |
 | 出问题了 | [故障排查](troubleshooting.md) | 按需 |
 
 ## 版本与兼容性一览
@@ -39,7 +39,7 @@
 | 链路协议 | v2（含 3.x 兼容扩展） | 见 [协议](protocol.md) |
 | 规则 schema | 1 | 见 [规则格式](rules-format.md) |
 | 配置 schema | 3 | 迁移器随 `hs_config` 落地（3.x） |
-| 插件 API | 0.1（实验性） | 见 [插件 API](plugin-api.md) |
+| 插件 API | 提案（未实现） | 见 [RFC-0001](https://github.com/H-S-10086/heshu-hs/blob/main/rfcs/0001-plugin-api.md) |
 
 ## 文档地图
 
@@ -52,7 +52,6 @@ docs/
 ├── threat-model.md          资产、威胁、缓解、残余风险
 ├── protocol.md              v2 契约摘要 + v3 扩展
 ├── rules-format.md          清理规则 JSON schema 与安全约束
-├── plugin-api.md            插件接口（实验性，含安全边界）
 ├── troubleshooting.md       症状 → 原因 → 处置
 ├── faq.md                   高频问答（含"为什么不做某事"）
 └── adr/                     架构决策记录（不可变）
@@ -63,10 +62,12 @@ docs/
 ## 本地构建文档站
 
 ```bash
-pip install mkdocs mkdocs-material pymdown-extensions jieba
-mkdocs serve          # http://127.0.0.1:8000
-mkdocs build --strict # CI 校验模式，链接错误会失败
+pip install mkdocs-material
+mkdocs serve            # http://127.0.0.1:8000
+mkdocs build --clean    # CI 同款构建（站外链接警告不阻断）
 ```
 
-文档改动与代码改动同流程：一个 PR 一件事，`--strict` 必须通过。
-发现文档与实现不一致，**以代码为准并提 Issue 修文档**——文档漂移本身就是 bug。
+在线站点：<https://h-s-10086.github.io/heshu-hs/>，由 `.github/workflows/docs.yml`
+在 `docs/` 或 `mkdocs.yml` 变更时自动部署。
+文档改动与代码改动同流程：一个 PR 一件事；发现文档与实现不一致，
+**以代码为准并提 Issue 修文档**——文档漂移本身就是 bug。

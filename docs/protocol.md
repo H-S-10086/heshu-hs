@@ -62,7 +62,7 @@ sequenceDiagram
     L-->>A: UDP CONNECT_ACCEPT {v:2, grant_code, mac}   %% 不含 token
     A->>W: GET /ws  Upgrade
     Note over A,W: Header: X-Transfer-Token / X-HS-Device / X-HS-Client / X-HS-Conn-Nonce
-    W->>W: token → TTL → IP 绑定 → 设备绑定 → 连接随机数
+    W->>W: token → 有效期 → IP 绑定 → 设备绑定 → 连接随机数
     W-->>A: welcome {v:2, proto:2, server, caps:[...]}
     A->>W: device_hello {device_id, name, app_version}   %% 3.x 扩展
     W-->>A: hello_ack {trusted:true, permissions:{...}}
@@ -220,7 +220,7 @@ canonical_json = json.dumps(obj, sort_keys=True, separators=(",",":"), ensure_as
 
 | 事件 | 行为 |
 | --- | --- |
-| 生成二维码 | 注册 `(token, key, nonce, code, created, expires)`，TTL 8 h |
+| 生成二维码 | 注册 `(token, key, nonce, code, created, expires)`；凭据长期有效，直到在「已配对设备」移除 |
 | 首次使用 token | 绑定源 IP（同 /24 宽松）+ 设备 ID（3.x） |
 | 心跳失败 3 次 | 关闭连接，保留 token（可重连） |
 | `bye` / `kick` | 立即吊销 token，≤1 s 关闭所有通道 |

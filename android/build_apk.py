@@ -37,12 +37,11 @@ import re
 
 # ==================== 路径配置 ====================
 
-# 开源环境优先读标准环境变量，找不到再回退到作者机器的默认路径
-JDK_HOME = (os.environ.get("JAVA_HOME")
-            or r"C:\Program Files\Microsoft\jdk-17.0.21.102-hotspot")
+# 构建机必须显式提供环境变量，避免把作者本机路径写进脚本
+JDK_HOME = os.environ.get("JAVA_HOME", "")
 SDK_ROOT = (os.environ.get("ANDROID_SDK_ROOT")
             or os.environ.get("ANDROID_HOME")
-            or r"E:\Android\Sdk")
+            or "")
 BUILD_TOOLS = os.path.join(SDK_ROOT, "build-tools", "34.0.0")
 ANDROID_JAR = os.path.join(SDK_ROOT, "platforms", "android-34", "android.jar")
 
@@ -197,6 +196,12 @@ def run(cmd, cwd=None, allow_fail=False):
 
 def check_tools():
     """检查构建所需工具是否齐全"""
+    if not JDK_HOME:
+        log("请设置 JAVA_HOME 指向 JDK 17（当前为空）")
+        raise SystemExit(1)
+    if not SDK_ROOT:
+        log("请设置 ANDROID_SDK_ROOT 或 ANDROID_HOME（当前为空）")
+        raise SystemExit(1)
     required = {
         "aapt2": AAPT2, "d8": D8, "apksigner": APKSIGNER,
         "zipalign": ZIPALIGN, "javac": JAVAC, "keytool": KEYTOOL,

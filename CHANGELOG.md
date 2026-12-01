@@ -139,7 +139,7 @@
   固定占位、不再随倒计时换行，整页内容不会反复上下跳动。
 - **手机端去掉系统标题栏**：改用无 ActionBar 主题，顶部「合枢 HS」标题条不再占用
   固定高度，会话与功能卡片可用空间更大。
-- **规则市场**：纯 Python Ed25519 验签、静态分析（拒绝根级通配/超量/REMOVESELF）、
+- **规则包导入**：纯 Python Ed25519 验签、静态分析（拒绝根级通配/超量/REMOVESELF）、
   只读 dry-run、版本回滚；随包信任库默认为空，需显式加入真实发布者公钥后才可安装规则包。
 - **空间洞察**：基于趋势快照的线性预测（剩余天数/置信度）、每周报告、
   3 个内置清理剧本（开发者空间回收/周末保养/隐私痕迹）。
@@ -156,11 +156,11 @@
 - **协议契约**：`protocol/v3.schema.json` + `hs_protocol.validate_message`，
   新消息 `device_hello` / `capability_update` / `clipboard_history` /
   `clipboard_pin` / `notification_reply`；未知类型保持忽略。
-- **质量工程**：协议/模糊测试，`bench/bench_scan.py`，
+- **质量工程**：协议/模糊测试，`tools/bench_scan.py`，
   `tools/coverage_gate.py`，`tools/mutation_check.py`，QR golden。
 - **打包修复**：PyInstaller 改为把源码树中的全部运行时代码模块加入
   `hiddenimports`，修复打包版动态导入页面（设备协同/连续体验/设备与信任/设置/
-  规则市场等）显示「模块暂不可用」的问题。
+  规则包导入等）显示「模块暂不可用」的问题。
 - **分发方式**：安装版改为 PyInstaller onedir（`dist/合枢HS/`，含 `_internal`），
   不再解压到 `%TEMP%\_MEIxxxx`；退出时不再出现「Failed to remove temporary
   directory」警告，冷启动也更快。便携版需拷贝整个文件夹。

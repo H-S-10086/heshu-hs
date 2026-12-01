@@ -21,7 +21,6 @@
 - [和 CCleaner / 360 有什么不同](#和-ccleaner--360-有什么不同)
 - [安装](#安装)
 - [安全承诺](#安全承诺)
-- [截图](#截图)
 - [架构](#架构)
 - [路线图](#路线图)
 - [参与贡献](#参与贡献)
@@ -56,30 +55,13 @@
 手机发文件到电脑  → 拖进去，走局域网直连，不经过任何服务器
 ```
 
-> **Demo GIF 位**（`docs/assets/demo.gif`，约 8 秒：扫描 → 勾选 → 清理 → 撤销）。
-> 录制脚本见 `docs/assets/README.md`；GIF 未合入前，可先按 [快速开始](#从源码运行) 本地跑一遍。
-
 ---
 
 ## 为什么开源
 
-清理软件是**权限最高、最难验证**的一类桌面软件：它能删你的文件、能读你的注册表、
-能在后台常驻。闭源产品要求你"信我"，而这个领域的商业史恰好证明这种信任经常被辜负
-（捆绑安装、静默改主页、把用户数据当资产）。
-
-开源不是为了"显得高尚"，而是解决三个具体问题：
-
-1. **可审计的删除逻辑**。`hs_pathguard.py` 里每一行路径校验你都能读；
-   `hs_cleancore.py` 里删了什么、跳过什么、为什么跳过，都有代码可查。
-   你不必相信我们的宣传，你可以读代码。
-2. **可验证的隐私承诺**。零遥测不是写在官网上的标语，而是"仓库里没有任何上报代码"。
-   任何人都能 `grep` 验证。
-3. **可持续的维护**。闭源产品的免费版通常靠广告或捆绑变现，最终走向"制造焦虑 → 卖会员"。
-   Apache-2.0 让"分叉"成为真实的退出选项：如果维护者跑偏，社区可以带走代码。
-
-我们也不假装开源能解决一切：它不能保证代码没 bug，不能保证维护者永远有空。
-所以配套写了 [GOVERNANCE.md](GOVERNANCE.md)（决策规则）与
-[ROADMAP.md](ROADMAP.md)（不做什么），把"人"的风险也摊开讲。
+清理软件权限高、行为难验证。开源让删除逻辑可逐行审计、零遥测可直接 `grep` 验证；
+如果维护者跑偏，Apache-2.0 也允许社区分叉带走代码。决策规则与"不做什么"见
+[GOVERNANCE.md](GOVERNANCE.md) 与 [ROADMAP.md](ROADMAP.md)。
 
 ---
 
@@ -113,31 +95,10 @@
 
 ## 安装
 
-### 方式一：Microsoft Store（推荐，自动更新）
+> Microsoft Store / winget / Scoop 渠道仍在准备中，清单未生效，**请勿照抄命令**；
+> 进度见 [ROADMAP.md](ROADMAP.md)。当前可用方式如下。
 
-> 商店上架进行中（见 [ROADMAP.md](ROADMAP.md) P4）。上架后此处会给出直达链接，
-> 应用 ID 与签名指纹会同步写入 [SECURITY.md](SECURITY.md)（当前 APK 指纹已公布）。
-
-### 方式二：winget
-
-```powershell
-winget install H-S-10086.HeShuHS
-```
-
-清单提交至 [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs)；
-未合并前可从 Release 附件下载 `H-S-10086.HeShuHS.yaml`，用
-`winget install --manifest <清单所在目录>` 本地安装。
-
-### 方式三：Scoop
-
-```powershell
-scoop bucket add heshu https://github.com/H-S-10086/scoop-bucket
-scoop install heshu/hs
-```
-
-> bucket 与清单随 3.0 发布同步建立；尚未生效前请用 GitHub Releases 或安装包。
-
-### 方式四：GitHub Releases（手动）
+### 方式一：GitHub Releases（手动）
 
 1. 打开 [Releases](https://github.com/H-S-10086/heshu-hs/releases/latest)，
    下载 `heshu-hs-<版本>-windows-setup.exe`、`heshu-hs-<版本>-android.apk`
@@ -156,7 +117,7 @@ scoop install heshu/hs
 5. 手机与电脑连同一 Wi-Fi：电脑「🔗 设备协同」→「开启全部服务」，手机 App 点
    「📷 扫码连接电脑」扫二维码，或在「自动发现」里选中电脑。同一局域网免访问码。
 
-### 方式五：免安装（拷贝整个程序文件夹）
+### 方式二：免安装（拷贝整个程序文件夹）
 
 ```powershell
 # 从安装目录或源码构建产物中拷贝整个 合枢HS 文件夹（含 _internal），不要只拷 exe
@@ -201,22 +162,6 @@ python main.py            # 仅需 Python 3.10+，零第三方运行时依赖
 - 所有删除可预览并生成审计清单；开启隔离区后可按批次还原（默认保留 7 天）；
 - 中高风险项默认不勾选，且需二次确认；
 - 发布产物提供 `SHA256SUMS` 与 SBOM，可选 Authenticode 签名（见 [SECURITY.md](SECURITY.md)）。
-
----
-
-## 截图
-
-| 位置 | 文件 | 说明 |
-| --- | --- | --- |
-| 主界面 · 扫描结果 | `docs/assets/screenshot-scan.png` | 分项列出垃圾来源、大小、风险等级 |
-| 清理确认 | `docs/assets/screenshot-confirm.png` | 逐项说明"删了会怎样"，可取消单项 |
-| 撤销上次清理 | `docs/assets/screenshot-undo.png` | 按批次还原，显示剩余保留天数 |
-| 设备协同 | `docs/assets/screenshot-link.png` | 二维码配对 + 已配对设备列表 |
-| 手机端会话 | `docs/assets/screenshot-android.png` | 会话气泡，按设备名区分来源 |
-| 深色主题 | `docs/assets/screenshot-dark.png` | 跟随系统 / 手动切换 |
-
-> 截图位暂为空占位。贡献截图请遵循 `docs/assets/README.md` 的规范
-> （1280×800、不含真实路径与 token、系统语言统一为简体中文）。
 
 ---
 
@@ -295,13 +240,14 @@ flowchart TB
 
 | 阶段 | 主题 | 亮点 | 状态 |
 | --- | --- | --- | --- |
-| 3.0 | 把地基补完 | 撤销时间线、影响模拟、设备信任、规则市场、空间洞察、连续体验、设置中心、SBOM/CodeQL | ✅ 已交付 |
+| 3.0 | 把地基补完 | 撤销时间线、影响模拟、设备信任、规则包导入（验签）、空间洞察、连续体验、设置中心、SBOM/CodeQL | ✅ 已交付 |
 | 3.1 | 从能用到好用 | 商店上架、F-Droid、更多语言、Authenticode 签名 | 进行中 |
 | 3.2 | 可运营 | 审计导出、远程管理、SLA | 规划 |
 | 4.0 | 生态 | 插件 API、插件市场、v4 协议提案、TLS/证书固定 | 规划 |
 
 完整版（含 Non-goals 与状态标记）见 [ROADMAP.md](ROADMAP.md)。
-文档站：[docs/index.md](docs/index.md)（本地 `mkdocs serve` 预览）。
+文档站：[https://h-s-10086.github.io/heshu-hs/](https://h-s-10086.github.io/heshu-hs/)
+（源文件在 `docs/`，本地预览 `mkdocs serve`）。
 
 ---
 
