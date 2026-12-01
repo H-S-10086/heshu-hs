@@ -40,7 +40,14 @@ jobs:
         run: python -m unittest tests.test_version_consistency -v
 
       - name: 全量单元测试（含版本守卫）
-        run: python -m unittest discover -s tests -v
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests -v 2>&1 | Tee-Object -FilePath unittest.log
+          if ($LASTEXITCODE -ne 0) {
+            # 日志接口需要认证；把失败尾部转成 annotation，公开仓库也能直接看到原因
+            Get-Content unittest.log -Tail 60 | ForEach-Object { Write-Host "::error::$_" }
+            exit 1
+          }
 
       - name: 文档站结构检查（不依赖 mkdocs）
         run: |
