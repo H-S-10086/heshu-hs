@@ -91,6 +91,31 @@ public final class HsCryptoTest {
         eq("STATE_TX_SEQ", "3", String.valueOf(tx.getTxSeq()));
         eq("STATE_RX_SEQ", "3", String.valueOf(rx.getRxSeq()));
 
+        // ---------- 跨连接密钥派生（与 PC hs_crypto.derive_conn_material 契约） ----------
+        final HsCrypto connA = HsCrypto.deriveConnection(KEY, NONCE, bytes(16, 16));
+        final HsCrypto connB = HsCrypto.deriveConnection(KEY, NONCE, bytes(32, 16));
+        String connWire = connA.seal("hello");
+        eq("CONN_SEAL_VECTOR", "AAAAAAAAAAFCYxJsG9Sy1AAZk9WHD7NGGb_cL24", connWire);
+        check("CONN_CIPHERTEXT_DIFFERS", !connWire.equals(connB.seal("hello")));
+        expectCryptoError("CONN_CROSS_OPEN_FAIL", new Runnable() {
+            public void run() {
+                try {
+                    connB.open(connWire);
+                } catch (HsCrypto.CryptoError e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        });
+        expectCryptoError("CONN_NONCE_LENGTH", new Runnable() {
+            public void run() {
+                try {
+                    HsCrypto.deriveConnection(KEY, NONCE, bytes(16, 15));
+                } catch (HsCrypto.CryptoError e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        });
+
         // ---------- HTTP 签名 ----------
         String sig = HsCrypto.httpSignHeader(KEY, "GET", "/api/files", new byte[0],
                 1, 1700000000L, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");

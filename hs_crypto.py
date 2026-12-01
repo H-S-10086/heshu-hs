@@ -119,6 +119,26 @@ def derive_pair_material(token, key, nonce, udp_secret=""):
 
 # ==================== 流加密封包 ====================
 
+def derive_conn_material(key, nonce, conn_nonce):
+    """
+    为单条连接派生独立的帧密钥/随机数。
+
+    二维码里的 key/nonce 是长期凭据；如果每条连接都直接用它并从 seq=1 开始，
+    同一把钥匙流会在多次重连间重复（两次一密）。客户端在握手时生成 16 字节
+    随机 conn_nonce，双方用 HKDF 派生本连接专用材料，即可保证连接间隔离。
+    """
+    conn = bytes(conn_nonce or b"")
+    if len(conn) != 16:
+        raise CryptoError("connection nonce must be 16 bytes")
+    key = bytes(key)
+    nonce = bytes(nonce)
+    if len(key) < 16 or len(nonce) < 8:
+        raise CryptoError("frame key/nonce too short")
+    conn_key = hkdf_like(key, b"hs-conn-key|" + conn)
+    conn_nonce2 = hkdf_like(nonce, b"hs-conn-nonce|" + conn, length=16)
+    return conn_key, conn_nonce2
+
+
 def stream(key, nonce, seq, length):
     """HMAC-SHA256 计数器模式密钥流（PROTOCOL_V2_SPEC 2.1）"""
     if length <= 0:

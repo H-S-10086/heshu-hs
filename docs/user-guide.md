@@ -12,7 +12,7 @@
 
 | 方式 | 命令 / 操作 | 适用 |
 | --- | --- | --- |
-| 安装包 | 双击 `合枢HS_安装包.exe` | 大多数用户 |
+| 安装包 | 双击 `heshu-hs-<版本>-windows-setup.exe` | 大多数用户 |
 | winget | `winget install H-S-10086.HeShuHS` | 习惯命令行 |
 | Scoop | `scoop install heshu/hs` | 开发者 |
 | 免安装 | 拷贝整个 `合枢HS` 文件夹（含 `_internal`）后运行其中的 `合枢HS.exe` | U 盘 / 不写系统位置 |
@@ -21,12 +21,13 @@
 程序启动时通过 UAC 请求管理员权限，以保证系统级功能可用。
 若检测到旧名版本 `C盘清理大师`，安装器会先静默卸载旧版，再安装新版，配置与会话历史保留。
 
-> 校验下载包：`Get-FileHash .\合枢HS_安装包.exe -Algorithm SHA256`，
+> 校验下载包：`Get-FileHash .\heshu-hs-3.0.0-windows-setup.exe -Algorithm SHA256`，
 > 与 Release 页的 `SHA256SUMS` 比对。
 
 ### 1.2 Android
 
-1. 从安装包目录取 `合枢HS.apk`，或用手机浏览器从 Release 页下载。
+1. 从安装包目录取 `合枢HS.apk`，或从 Release 页下载
+   `heshu-hs-<版本>-android.apk`（与官方签名指纹见 `SECURITY.md`）。
 2. 允许"安装未知来源应用"（系统会提示，安装完可关掉）。
 3. 安装后首次启动会请求三项权限，**每一项都可以单独拒绝**：
    - 通知使用权（读取通知 → 转发到电脑）
@@ -276,7 +277,7 @@ $env:HESHU_QUARANTINE = "1"
 | 数据 | 位置 | 处理方式 |
 | --- | --- | --- |
 | 配置 / 历史 / 日志 / 隔离区 | `%LOCALAPPDATA%\HeShuHS` | 删除整个目录 |
-| 清理备份（注册表/启动项） | `%USERPROFILE%\CleanMasterBackup` | 确认无需恢复后删除 |
+| 清理备份（注册表/hosts/右键菜单） | `%LOCALAPPDATA%\HeShuHS\backups` | 确认无需恢复后删除 |
 | 自动清理计划任务 | `合枢HS-自动清理` | `schtasks /Delete /TN "合枢HS-自动清理" /F` |
 | 右键菜单「发送到手机」 | `HKCU\Software\Classes\*\shell\HeShuSendToPhone` | 3.0 起卸载时自动删除 |
 

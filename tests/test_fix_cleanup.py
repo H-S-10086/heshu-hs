@@ -32,7 +32,8 @@ _ENV_KEYS = ("USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP",
 
 class IsolatedEnvTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="hs_fix_")
+        self.tmp = tempfile.TemporaryDirectory(prefix="hs_fix_",
+                                                ignore_cleanup_errors=True)
         self.root = self.tmp.name
         self.old_env = {k: os.environ.get(k) for k in _ENV_KEYS}
         os.environ["USERPROFILE"] = os.path.join(self.root, "User")

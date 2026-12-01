@@ -17,9 +17,9 @@
 | A4 | 通知正文 | 高 | 内存 / 可选本地历史 |
 | A5 | 麦克风音频 | 极高 | 仅内存（不落盘） |
 | A6 | 配对设备清单（设备名/IP/设备 ID 哈希） | 中 | `link_paired.json` |
-| A7 | 清理清单与备份 | 中 | `%LOCALAPPDATA%` / `CleanMasterBackup` |
+| A7 | 清理清单与备份 | 中 | `%LOCALAPPDATA%\HeShuHS` |
 | A8 | 发布产物完整性（安装包、APK） | 高 | 分发渠道 |
-| A9 | 签名私钥 | 极高 | 离线介质 |
+| A9 | 签名私钥 | 极高 | GitHub Actions Secrets + 离线介质（不入库） |
 
 ---
 
@@ -93,6 +93,19 @@
   tag 用常量时间比较；HTTP 侧另有 `nonce` 缓存（10 分钟）+ `seq > last_seq`。
 - **残余**：断连本身可被用作 DoS（见 T8）。
 
+### T3A 跨连接钥匙流复用（Cryptanalysis）— 风险：高 → 缓解后：低
+
+- **场景**：同一二维码的长期 `key/nonce` 被多条连接从 `seq=1` 直接使用，
+  不同连接的明文用同一把钥匙流加密，形成"两次一密"，可恢复明文。
+- **缓解**：
+  - 客户端每次 WS/蓝牙握手生成 16 字节随机 `X-HS-Conn-Nonce`；
+  - 双方用 HKDF 派生本连接专用 key/nonce，连接之间密钥流互不相干；
+  - 服务端缺少该随机数时拒绝 v2 会话（HTTP 426 / WS 4003），
+    不再"静默退回旧派生"；
+  - 跨端固定向量覆盖 Python `hs_crypto` 与 Java `HsCrypto`（含错误密钥交叉解包必失败）。
+- **残余**：需要升级到 3.0.0 及以上客户端；更旧的客户端会被拒绝连接，
+  这是为消除复用风险有意放弃的兼容性。
+
 ### T4 未授权访问文件（Elevation of Privilege）— 风险：高 → 缓解后：低
 
 - **场景**：B 不带 token 直接请求 `/api/files` 列目录或下载。
@@ -143,8 +156,11 @@
 ### T9 本地数据读取（Information Disclosure）— 风险：中 → 缓解后：中
 
 - **场景**：C 读取 `%LOCALAPPDATA%\HeShuHS\*.json` 拿到 token 与历史。
-- **缓解**：文件权限 0600；token 不落盘明文（只存哈希/前缀用于展示）；历史默认不开启。
-- **残余**：**同用户权限下无法真正隔离**——这是 OS 权限模型边界。DPAPI 加密可作为 3.x 增强项（需引入 Windows API 调用，仍属标准库 ctypes 范围）。
+- **缓解**：配对 token / 会话密钥用 Windows DPAPI 加密后落盘（权限 0600）；
+  其它配置与历史位于 `%LOCALAPPDATA%\HeShuHS`；历史默认不开启；日志正文脱敏。
+- **残余**：同用户权限的进程可调用同一 DPAPI 解密，**无法真正隔离**——这是
+  OS 权限模型边界。若需要更强隔离，应把敏感数据放入独立低权限进程/凭据管理器
+  （见 ADR-0003，4.0 候选）。
 
 ### T10 恶意 App 冒充客户端（Spoofing）— 风险：中 → 缓解后：低
 
@@ -171,8 +187,9 @@
 
 - **场景**：E 替换下载站的安装包，或劫持更新通道。
 - **缓解**：
-  - Release 提供 `SHA256SUMS` + SBOM；文档教用户校验；
-  - 3.0 起部分产物 Authenticode 签名，更新校验用 `WinVerifyTrust`（若已签名）；
+  - Release 提供 `SHA256SUMS` + SBOM + APK 证书指纹 `APK-CERT-SHA256.txt`；
+  - Android 官方包使用私有密钥签名（Secrets 注入），指纹公布在 `SECURITY.md`；
+  - Windows 产物当前未做 Authenticode 签名，安装前请以 SHA256 为准；
   - 更新客户端**只允许 https**，必须 SHA256 匹配；
   - 3.0 不托管更新服务器（无自动更新 = 无自动更新通道可劫持）。
 - **残余**：用户不校验就双击运行——这是用户行为，无法技术解决。因此把"校验"写进 README 首屏。
@@ -198,11 +215,12 @@
 | --- | --- | --- | --- |
 | T1/T3 | 帧加密 + seq | `hs_crypto.py` / `ws_server.py` | `tests/test_fix_crypto.py` |
 | T2/T4 | token TTL/IP 绑定/签名 | `file_transfer.py` / `link_service.py` | `tests/test_fix_network.py` |
+| T3A | 每连接派生 key/nonce | `hs_crypto.py` / `ws_server.py` / `WsClient.java` | `test_fix_crypto.py` / `HsCryptoTest.java` |
 | T5 | 文件名清洗 + realpath | `file_transfer.py` | `tests/test_fix_network.py` |
 | T6 | 最终路径护栏 | `hs_pathguard.py` | `tests/test_hardening.py` |
 | T7 | UAC 提权 + 路径校验 | `installer.iss` / `software_manager.py` | 手工验收 |
 | T8 | 频率限制 | `hs_netguard.py` | `tests/test_fix_network.py` |
-| T9 | 0600 权限 | `hs_atomic.py` / `hs_config.py` | `tests/test_fix_cleanup.py` |
+| T9 | 0600 + DPAPI | `hs_atomic.py` / `hs_dpapi.py` / `link_service.py` | `tests/test_hardening.py` |
 | T10 | 设备绑定 | `hs_trust.py`（3.x） | 待补 |
 | T11 | 敏感内容过滤 | `page_link.py` | 手工验收 |
 | T12 | 二次确认 + 状态条 | `mic_receiver.py` | 手工验收 |

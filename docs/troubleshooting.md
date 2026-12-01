@@ -105,7 +105,7 @@ Remove-Item "$env:LOCALAPPDATA\HeShuHS\config.json"
 | 项 | 内容 |
 | --- | --- |
 | 成因 | 误删了仍在使用的键（例如便携软件的关联项） |
-| 处理 | 备份在 `%USERPROFILE%\CleanMasterBackup\registry\`，找到对应的 `.reg` 双击导入 |
+| 处理 | 备份在 `%LOCALAPPDATA%\HeShuHS\backups\registry\`，找到对应的 `.reg` 双击导入 |
 | 预防 | 注册表清理默认只清"确认无对应程序"的项；不确定时不要勾选 |
 
 ---
@@ -213,7 +213,7 @@ netstat -ano | findstr :47777
 | `%LOCALAPPDATA%\HeShuHS\logs\app-*.log` | 运行日志（滚动 5 个） |
 | `%LOCALAPPDATA%\HeShuHS\logs\crash.log` | 崩溃栈（含版本/OS/最后 50 行） |
 | `%LOCALAPPDATA%\HeShuHS\manifests\*.json` | 清理清单 |
-| `%USERPROFILE%\CleanMasterBackup\` | 注册表/启动项/hosts 备份 |
+| `%LOCALAPPDATA%\HeShuHS\backups\` | 注册表/启动项/hosts 备份 |
 
 日志已脱敏：token、剪贴板与通知正文只保留首尾各 8 字符。
 **导出前请自行检查是否含不愿公开的信息**。

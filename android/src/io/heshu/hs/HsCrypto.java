@@ -267,6 +267,44 @@ public final class HsCrypto {
     private long txSeq = 1;
     private long rxSeq = 1;
 
+    /** HKDF-like（与 PC hs_crypto.hkdf_like 一致，salt 固定） */
+    private static byte[] hkdfLike(byte[] master, byte[] info, int length)
+            throws CryptoError {
+        byte[] salt = "HeShuHS-v2-HKDF-SALT".getBytes(UTF8);
+        byte[] prk = hmac(salt, master == null ? new byte[0] : master);
+        ByteArrayOutputStream out = new ByteArrayOutputStream(length);
+        byte[] block = new byte[0];
+        int counter = 1;
+        while (out.size() < length) {
+            block = hmac(prk, concat(block, info == null ? new byte[0] : info,
+                    new byte[]{(byte) counter}));
+            out.write(block, 0, block.length);
+            counter++;
+        }
+        byte[] raw = out.toByteArray();
+        byte[] trimmed = new byte[length];
+        System.arraycopy(raw, 0, trimmed, 0, length);
+        return trimmed;
+    }
+
+    /**
+     * 为单条连接派生独立帧材料。
+     *
+     * 二维码里的 key/nonce 长期不变；若每条连接都从 seq=1 直接用，
+     * 多次重连会复用同一把钥匙流（两次一密）。connNonce 由客户端在握手时
+     * 随机生成（16 字节），双方派生本连接专用 key/nonce。
+     */
+    public static HsCrypto deriveConnection(byte[] key, byte[] nonce, byte[] connNonce)
+            throws CryptoError {
+        if (connNonce == null || connNonce.length != 16) {
+            throw new CryptoError("connection nonce must be 16 bytes");
+        }
+        byte[] connKey = hkdfLike(key, concat("hs-conn-key|".getBytes(UTF8), connNonce), 32);
+        byte[] connNonce2 = hkdfLike(nonce,
+                concat("hs-conn-nonce|".getBytes(UTF8), connNonce), 16);
+        return new HsCrypto(connKey, connNonce2);
+    }
+
     public HsCrypto(byte[] key, byte[] nonce) throws CryptoError {
         if (key == null || key.length < 16) {
             throw new CryptoError("frame key too short");

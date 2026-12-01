@@ -41,11 +41,24 @@
   → 输出发布清单，避免手工漏步。
 - CI 新增 **CodeQL**（Python）、**gitleaks** 密钥扫描、**SBOM** 生成三条工作流；
   测试矩阵保持 3.10 / 3.11 / 3.12 + compileall + unittest + 版本守卫。
-- 发布产物提供 `SHA256SUMS` 与 SBOM；补充 Authenticode 校验说明
-  （`Get-AuthenticodeSignature`）与「哈希不匹配一定有问题」的判定原则。
+- 发布产物提供 `SHA256SUMS`、SBOM 与 APK 证书指纹；Windows 产物暂未做
+  Authenticode 签名，校验以 SHA256 为准。
 - 版本守卫扩展：`README`、`docs/index.md`、`installer.iss`、
   `AndroidManifest.xml`、`build_apk.py`、`CHANGELOG` 顶部、Issue 模板
   统一以 `version.py` 为单一源校验。
+
+### 安全修复（发布前审计）
+
+- **跨连接钥匙流复用**：WS/蓝牙握手新增 `X-HS-Conn-Nonce`（16 字节随机），
+  双方 HKDF 派生本连接专用帧密钥；缺少该头的 v2/蓝牙连接被拒绝（426/4003），
+  不再复用同一把钥匙流。补 Python/Java 固定向量与交叉解包失败测试。
+- **官方 APK 签名**：改用私有发布密钥（GitHub Actions Secrets 注入，不入库），
+  指纹公布在 `SECURITY.md` 与 Release 附件 `APK-CERT-SHA256.txt`；
+  仓库内公开开发密钥只用于 `io.heshu.hs.dev` 开发包，杜绝"公开私钥冒充官方更新"。
+- **凭据落盘**：配对 token / 会话密钥改用 Windows DPAPI 加密
+  （`%LOCALAPPDATA%\HeShuHS\link_paired.json`，0600），并一次性迁移旧目录。
+- **默认值对齐**：剪贴板同步默认关闭（与 PRIVACY/用户手册一致）；
+  配对/设置/备份统一迁入 `%LOCALAPPDATA%\HeShuHS`。
 
 ### 安装与升级
 
@@ -63,8 +76,8 @@
 - Android 包名 `com.cleanmaster.link` → **`io.heshu.hs`**；
   主 scheme `heshu://`，保留 `cmlink://` 作为旧链接兼容。
 - 对外文案、exe、安装目录、自动清理计划任务统一为「合枢 HS」；
-  仅数据目录 `%LOCALAPPDATA%\HeShuHS` 与 `%USERPROFILE%\CleanMasterBackup`
-  为保留用户数据而沿用旧路径。
+  数据目录统一为 `%LOCALAPPDATA%\HeShuHS`（旧 `%USERPROFILE%\CleanMasterBackup`
+  仅做一次性迁移读取）。
 
 ### 产品能力
 

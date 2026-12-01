@@ -36,7 +36,9 @@ class TempHomeCase(unittest.TestCase):
     """把状态目录整体搬到 tempfile，避免污染真实用户目录。"""
 
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        # TEMP/TMP 会被指到该临时目录；外部工具（如 PowerShell）可能在目录里
+        # 留下短暂占用的 __PSScriptPolicyTest_*.ps1，cleanup 不应因此让测试失败。
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.home = self._tmp.name
         self._old_env = {key: os.environ.get(key) for key in _ENV_KEYS}
         for key in ("LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP"):
@@ -400,6 +402,8 @@ class LinkServiceMessageTest(TempHomeCase):
     def test_clipboard_message_records_history(self):
         device_id = self._bind()
         session = FakeSession(device_id=device_id)
+        # 剪贴板同步默认关闭（隐私默认值）；记录历史需显式开启
+        self.link.clipboard_sync_enabled = True
         self.link._handle_message({"type": "clipboard", "text": "来自手机"},
                                   session)
         rows = self.history.list(5)

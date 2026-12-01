@@ -136,6 +136,25 @@ class PairingV2Test(unittest.TestCase):
         self.assertEqual(fired, [rec["token"]])
         self.assertFalse(self.pm.check_token(rec["token"]))
 
+    def test_frame_crypto_requires_conn_nonce(self):
+        """v2 会话没有连接随机数必须拒绝，防止跨连接复用钥匙流"""
+        with _EnvGuard(LOCALAPPDATA=self.tmp.name):
+            rec = self.pm.issue_pairing_v2("手机", "192.168.1.5")
+        with self.assertRaises(hc.CryptoError):
+            self.pm.frame_crypto_for_token(rec["token"])
+        box = self.pm.frame_crypto_for_token(rec["token"], bytes(16))
+        self.assertIsNotNone(box)
+
+    def test_frame_crypto_isolated_per_connection(self):
+        with _EnvGuard(LOCALAPPDATA=self.tmp.name):
+            rec = self.pm.issue_pairing_v2("手机", "192.168.1.5")
+        a = self.pm.frame_crypto_for_token(rec["token"], bytes(16))
+        b = self.pm.frame_crypto_for_token(rec["token"], bytes([7] * 16))
+        wire = a.seal("同一段明文")
+        self.assertNotEqual(wire, b.seal("同一段明文"))
+        with self.assertRaises(hc.CryptoError):
+            b.open(wire)
+
     def test_deeplink_v2_fields(self):
         with _EnvGuard(LOCALAPPDATA=self.tmp.name):
             rec = self.pm.issue_pairing_v2("电脑", "192.168.1.5")

@@ -317,6 +317,18 @@ class PairingHardeningTest(unittest.TestCase):
         self.assertTrue(tok)
         self.assertTrue(pm.check_token(tok))
 
+    def test_state_file_encrypted_and_reloadable(self):
+        """配对 token / 会话密钥不得以明文落盘（Windows 使用 DPAPI）"""
+        pm = self._pm()
+        rec = pm.issue_pairing_v2("手机", "192.168.1.5")
+        with open(pm.state_file, "rb") as f:
+            raw = f.read()
+        self.assertNotIn(rec["token"].encode("utf-8"), raw)
+        self.assertNotIn(rec["key"].encode("utf-8"), raw)
+        again = self.link_service.PairingManager(state_file=pm.state_file)
+        self.assertTrue(again.check_token(rec["token"]))
+        self.assertIn(rec["token"], again.v2)
+
 
 if __name__ == "__main__":
     unittest.main()

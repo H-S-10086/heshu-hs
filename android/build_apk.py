@@ -52,18 +52,30 @@ RES_DIR = os.path.join(PROJECT_DIR, "res")
 SRC_DIR = os.path.join(PROJECT_DIR, "src")
 LIBS_DIR = os.path.join(PROJECT_DIR, "libs")
 BUILD_DIR = os.path.join(PROJECT_DIR, "build")
-OUT_APK = os.path.join(PROJECT_DIR, "合枢HS.apk")
 
-# 签名密钥策略：Android 强制要求 APK 签名，且覆盖安装必须使用同一把密钥。
-# 为了让开源构建/更新可复现，项目内置一把固定的公开开发密钥（android/keystore/），
-# 任何 clone 构建出的 APK 签名都一致；它不是商店发布密钥，不能用于上架。
-# 缺失时拒绝构建，只有显式 --new-key 才会生成（会导致旧版无法覆盖安装）。
+# 签名密钥策略
+# ------------
+# · 官方 Release：必须通过 CI Secrets 注入私有签名密钥
+#   （HS_KEYSTORE_B64 = keystore 的 base64；HS_KS_PASS = 口令；HS_KS_ALIAS 可选）。
+#   私钥不入库、不出现在构建日志，公钥指纹随 Release 附件公布。
+# · 开发/本地构建：使用仓库内置的公开开发密钥（android/keystore/heshu-dev.jks）。
+#   为避免被误当作官方包（也避免有人用公开私钥伪造更新），开发包强制加包名
+#   后缀 `.dev`，与官方包 `io.heshu.hs` 不能互相覆盖。
+# 缺失开发密钥时拒绝构建；只有显式 --new-key 才会生成（会导致旧版无法覆盖安装）。
 _TRACKED_KEY = os.path.join(PROJECT_DIR, "keystore", "heshu-dev.jks")
 _TRACKED_PASS = os.path.join(PROJECT_DIR, "keystore", "heshu-dev.pass")
-KEYSTORE = os.environ.get("HS_KEYSTORE") or (
-    _TRACKED_KEY if os.path.isfile(_TRACKED_KEY)
-    else os.path.join(PROJECT_DIR, "cleanmaster.keystore"))
-KS_ALIAS = os.environ.get("HS_KS_ALIAS", "cleanmaster")
+_RELEASE_KEY_B64 = (os.environ.get("HS_KEYSTORE_B64") or "").strip()
+_RELEASE_KEY_PATH = (os.environ.get("HS_KEYSTORE") or "").strip()
+_RELEASE_PASS = os.environ.get("HS_KS_PASS") or ""
+_IS_RELEASE = bool((_RELEASE_KEY_B64 or _RELEASE_KEY_PATH) and _RELEASE_PASS)
+
+if _IS_RELEASE:
+    # base64 形式在 ensure_keystore() 里解码到 build/（避免明文落盘到仓库）
+    KEYSTORE = _RELEASE_KEY_PATH or os.path.join(BUILD_DIR, "release.jks")
+    KS_ALIAS = os.environ.get("HS_KS_ALIAS", "heshu")
+else:
+    KEYSTORE = _TRACKED_KEY
+    KS_ALIAS = os.environ.get("HS_KS_ALIAS", "cleanmaster")
 KS_CN = "HeShu HS"
 KS_ORG = "HeShu"
 _PASS_FILE = _TRACKED_PASS if os.path.isfile(_TRACKED_PASS) else os.path.join(
@@ -72,12 +84,12 @@ _ALLOW_NEW_KEY = False
 
 
 def _keystore_password():
-    """口令只来自环境变量或本机 gitignored 文件；缺失时拒绝构建。"""
+    """发布构建只接受 HS_KS_PASS；开发构建读取仓库内的公开开发口令。"""
+    if _IS_RELEASE:
+        return _RELEASE_PASS
     env_pass = os.environ.get("HS_KS_PASS")
     if env_pass:
         return env_pass
-    if os.environ.get("HS_KEYSTORE") and not env_pass:
-        raise SystemExit("发布构建必须通过 HS_KS_PASS 提供签名口令")
     if os.path.isfile(_PASS_FILE):
         with open(_PASS_FILE, "r", encoding="utf-8") as f:
             value = f.read().strip()
@@ -106,8 +118,10 @@ TARGET_SDK = "34"
 # 版本单一常量：manifest versionName / versionCode 与 R.string.app_version 均由这里生成
 APP_VERSION = "3.0.0"
 VERSION_CODE = "17"
-APP_PACKAGE = "io.heshu.hs"
-APP_LABEL = "合枢 HS"
+APP_PACKAGE = "io.heshu.hs" if _IS_RELEASE else "io.heshu.hs.dev"
+APP_LABEL = "合枢 HS" if _IS_RELEASE else "合枢 HS Dev"
+OUT_APK = os.path.join(PROJECT_DIR,
+                       "合枢HS.apk" if _IS_RELEASE else "合枢HS-dev.apk")
 
 AAPT2 = os.path.join(BUILD_TOOLS, "aapt2.exe")
 D8 = os.path.join(BUILD_TOOLS, "d8.bat")
@@ -184,7 +198,8 @@ def clean():
     for d in (BUILD_DIR,):
         if os.path.isdir(d):
             shutil.rmtree(d, ignore_errors=True)
-    for f in (OUT_APK,):
+    for name in ("合枢HS.apk", "合枢HS-dev.apk"):
+        f = os.path.join(PROJECT_DIR, name)
         if os.path.exists(f):
             os.remove(f)
     log("已清理 build 目录与旧 APK")
@@ -215,14 +230,38 @@ def prepare_version(build_dir):
 
 
 def ensure_keystore():
-    """复用既有签名密钥；只有显式 --new-key 才生成（会破坏覆盖升级）。"""
+    """准备签名密钥。
+
+    官方构建：从 HS_KEYSTORE_B64（CI Secret）解码，或使用 HS_KEYSTORE 指向的文件；
+    两者都缺失时直接失败，绝不生成新密钥。
+    开发构建：复用仓库内公开开发密钥；只有显式 --new-key 才生成（会破坏覆盖升级）。
+    """
+    if _IS_RELEASE:
+        if not os.path.isfile(KEYSTORE) and _RELEASE_KEY_B64:
+            import base64
+            try:
+                raw = base64.b64decode(_RELEASE_KEY_B64)
+            except Exception:
+                raise SystemExit("HS_KEYSTORE_B64 不是合法的 base64 数据")
+            os.makedirs(BUILD_DIR, exist_ok=True)
+            with open(KEYSTORE, "wb") as f:
+                f.write(raw)
+            try:
+                os.chmod(KEYSTORE, 0o600)
+            except Exception:
+                pass
+        if not os.path.isfile(KEYSTORE):
+            raise SystemExit(
+                "官方构建缺少签名密钥：请配置 HS_KEYSTORE_B64（推荐）"
+                "或 HS_KEYSTORE，同时提供 HS_KS_PASS")
+        return
     if os.path.exists(KEYSTORE):
         return
     if not _ALLOW_NEW_KEY:
         raise SystemExit(
-            "缺少签名密钥 %s。\n"
-            "Android 覆盖安装要求签名一致；自动换钥会让旧版无法升级。\n"
-            "请找回旧密钥，或确认要放弃旧版后运行：python build_apk.py --new-key" % KEYSTORE)
+            "缺少开发签名密钥 %s。\n"
+            "官方 Release 请用 HS_KEYSTORE_B64/HS_KS_PASS 注入私有密钥；\n"
+            "本地开发请恢复仓库内的公开开发密钥。" % KEYSTORE)
     log("[0/8] 生成新的签名密钥（注意：旧版将无法覆盖安装）...")
     run([KEYTOOL, "-genkeypair", "-v",
          "-keystore", KEYSTORE,
@@ -265,6 +304,9 @@ def build():
          "-R", res_zip,
          "-R", gen_res_zip,
          "--java", gen_dir,
+         # 开发包 manifest package 带 .dev 后缀，但 Java 源码包名仍是 io.heshu.hs；
+         # 固定 R 的生成包，避免源码里 unqualified R 解析失败。
+         "--custom-package", "io.heshu.hs",
          "--min-sdk-version", MIN_SDK,
          "--target-sdk-version", TARGET_SDK,
          "--auto-add-overlay"])
@@ -359,6 +401,24 @@ def build():
     for line in (out or "").splitlines():
         if any(k in line for k in ("Verifies", "v1", "v2", "v3", "Number of signers")):
             log("    " + line.strip())
+
+    # 公布签名证书 SHA-256 指纹（Release 附件），便于用户核对官方包
+    cert_out, _cert_err, _cert_rc = run(
+        [APKSIGNER, "verify", "--print-certs", signed], allow_fail=True)
+    fingerprint = ""
+    for line in (cert_out or "").splitlines():
+        low = line.lower()
+        if "sha-256" in low and "certificate" in low:
+            fingerprint = line.split(":", 1)[-1].strip()
+            break
+    cert_path = os.path.join(PROJECT_DIR, "APK-CERT-SHA256.txt")
+    try:
+        with open(cert_path, "w", encoding="ascii") as f:
+            f.write("package=%s\nmode=%s\nsha256=%s\n"
+                    % (APP_PACKAGE, "release" if _IS_RELEASE else "dev",
+                       fingerprint or "unknown"))
+    except Exception:
+        pass
     os.replace(signed, OUT_APK)
 
     size_mb = os.path.getsize(OUT_APK) / (1024.0 * 1024.0)
@@ -366,6 +426,10 @@ def build():
     log("=" * 56)
     log("构建成功: %s" % OUT_APK)
     log("APK 大小: %.2f MB" % size_mb)
+    log("签名模式: %s（%s）" % (
+        "官方" if _IS_RELEASE else "开发", APP_PACKAGE))
+    if fingerprint:
+        log("证书 SHA-256: %s" % fingerprint)
     log("=" * 56)
 
 

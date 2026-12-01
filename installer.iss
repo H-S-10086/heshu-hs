@@ -77,14 +77,17 @@ chinesesimplified.UninstallKeepData=卸载不会删除你的配置、历史与�
 english.CreateDesktopIcon=Create a desktop shortcut
 english.AdditionalIcons=Additional options:
 english.LaunchApp=Launch HeShu HS now
-english.UninstallKeepData=Uninstall keeps your config, history and cleanup backups (%LOCALAPPDATA%\HeShuHS, %USERPROFILE%\CleanMasterBackup). See README and PRIVACY.md in the install folder.
+english.UninstallKeepData=Uninstall keeps your config, history and cleanup backups (%LOCALAPPDATA%\HeShuHS). See README and PRIVACY.md in the install folder.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
 Source: "dist\合枢HS\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 官方包必须带 APK；开发构建（io.heshu.hs.dev）不冒充官方包，允许不带 APK 做烟测
+#if FileExists(AddBackslash(SourcePath) + "android\合枢HS.apk")
 Source: "android\合枢HS.apk"; DestDir: "{app}"; DestName: "合枢HS.apk"; Flags: ignoreversion
+#endif
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "PRIVACY.md"; DestDir: "{app}"; Flags: ignoreversion

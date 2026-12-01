@@ -22,6 +22,8 @@ android/CleanMasterLink.apk
 android/CleanMasterLink.apk.idsig
 android/合枢HS.apk
 android/合枢HS.apk.idsig
+android/合枢HS-dev.apk
+android/APK-CERT-SHA256.txt
 *.apk
 *.idsig
 

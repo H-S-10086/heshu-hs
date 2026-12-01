@@ -29,7 +29,7 @@ class CoreTest(unittest.TestCase):
 
 class GuardTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.old = {k: os.environ.get(k) for k in ("LOCALAPPDATA","USERPROFILE","TEMP")}
         os.environ["LOCALAPPDATA"] = self.tmp.name
         os.environ["USERPROFILE"] = self.tmp.name

@@ -807,8 +807,13 @@ class SysReclaimEngine:
     def backup_registry_key(self, root_name, sub_path, backup_dir=None):
         """用 reg.exe 导出单个注册表键作为备份"""
         if backup_dir is None:
-            backup_dir = os.path.join(os.environ.get("USERPROFILE", ""),
-                                      "CleanMasterBackup", "contextmenu")
+            try:
+                import hs_config
+                base = os.path.join(hs_config.backup_dir(), "contextmenu")
+            except Exception:
+                base = os.path.join(os.environ.get("USERPROFILE", ""),
+                                    "HeShuHSBackup", "contextmenu")
+            backup_dir = base
         os.makedirs(backup_dir, exist_ok=True)
         safe = re.sub(r"[^A-Za-z0-9_\-]", "_", sub_path)[:80]
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")

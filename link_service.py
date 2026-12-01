@@ -34,9 +34,9 @@ from ctypes import wintypes
 
 import hs_atomic
 import hs_crypto
+import hs_dpapi
 import hs_netguard
 from ws_server import WebSocketHub, WebSocketSession, OP_TEXT, OP_BINARY
-
 
 # ==================== 协议常量 ====================
 
@@ -259,6 +259,30 @@ class DiscoveryResponder:
 
 # ==================== 配对管理 ====================
 
+_STATE_MAGIC = b"HSP1"   # DPAPI 加密的配对状态文件前缀
+
+
+def _app_state_dir():
+    """本机状态目录：%LOCALAPPDATA%\\HeShuHS（与其它配置/历史一致）"""
+    try:
+        import hs_config
+        return hs_config.state_dir()
+    except Exception:
+        local = os.environ.get("LOCALAPPDATA")
+        if not local:
+            local = os.path.join(
+                os.environ.get("USERPROFILE") or os.path.expanduser("~"),
+                "AppData", "Local")
+        return os.path.join(local, "HeShuHS")
+
+
+def _legacy_state_file(name):
+    """旧品牌目录（仅用于一次性迁移读取，不再写入）"""
+    return os.path.join(
+        os.environ.get("USERPROFILE", os.environ.get("TEMP", ".")),
+        "CleanMasterBackup", name)
+
+
 class PairingManager:
     """
     管理访问码与 token。
@@ -279,9 +303,12 @@ class PairingManager:
         self.allow_legacy = (hs_netguard.allow_legacy() if allow_legacy is None
                              else bool(allow_legacy))
         self.sig_verifier = hs_crypto.HttpSignatureVerifier()
-        self.state_file = state_file or os.path.join(
-            os.environ.get("USERPROFILE", os.environ.get("TEMP", ".")),
-            "CleanMasterBackup", "link_paired.json")
+        if state_file:
+            self.state_file = os.path.abspath(state_file)
+            self._legacy_state_file = None
+        else:
+            self.state_file = os.path.join(_app_state_dir(), "link_paired.json")
+            self._legacy_state_file = _legacy_state_file("link_paired.json")
         self._load()
 
     def set_revoke_callback(self, callback):
@@ -315,12 +342,22 @@ class PairingManager:
             return self.code
 
     def _load(self):
-        if not os.path.exists(self.state_file):
+        path = self.state_file
+        migrating = False
+        if not os.path.exists(path) and self._legacy_state_file \
+                and os.path.exists(self._legacy_state_file):
+            # 旧品牌目录一次性迁移：只读旧文件，成功后写入新目录
+            path = self._legacy_state_file
+            migrating = True
+        if not os.path.exists(path):
             self._save()
             return
         try:
-            with open(self.state_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            with open(path, "rb") as f:
+                raw_bytes = f.read()
+            if raw_bytes.startswith(_STATE_MAGIC):
+                raw_bytes = hs_dpapi.unprotect(raw_bytes[len(_STATE_MAGIC):])
+            data = json.loads(raw_bytes.decode("utf-8"))
             if isinstance(data, dict):
                 saved_code = str(data.get("pair_code") or "").strip()
                 if len(saved_code) == 6 and saved_code.isdigit():
@@ -351,9 +388,8 @@ class PairingManager:
                     if exp2 > now:
                         kept2[tok] = info
                 self.v2 = kept2
-                if len(kept) != len(raw) or len(kept2) != len(raw2):
-                    self._save()
-                elif not data.get("pair_code"):
+                if migrating or len(kept) != len(raw) or len(kept2) != len(raw2) \
+                        or not data.get("pair_code"):
                     self._save()
         except Exception:
             self.tokens = {}
@@ -362,9 +398,16 @@ class PairingManager:
     def _save(self):
         try:
             os.makedirs(os.path.dirname(self.state_file), exist_ok=True)
-            with open(self.state_file, "w", encoding="utf-8") as f:
-                json.dump({"tokens": self.tokens, "v2": self.v2,
-                           "pair_code": self.code}, f, ensure_ascii=False)
+            body = json.dumps({"tokens": self.tokens, "v2": self.v2,
+                               "pair_code": self.code},
+                              ensure_ascii=False).encode("utf-8")
+            try:
+                # DPAPI 绑定当前 Windows 用户；非 Windows 回退明文（仅测试环境）
+                payload = _STATE_MAGIC + hs_dpapi.protect(body)
+            except Exception:
+                payload = body
+            with open(self.state_file, "wb") as f:
+                f.write(payload)
             try:
                 os.chmod(self.state_file, 0o600)
             except Exception:
@@ -501,18 +544,30 @@ class PairingManager:
             return hs_crypto.b64url_decode(rec["key"])
         return hs_crypto.token_key(token, b"hs-http-v2")
 
-    def frame_crypto_for_token(self, token):
-        """WS/BS 帧加密用的有状态 CryptoBox（每方向独立实例）"""
+    def frame_crypto_for_token(self, token, conn_nonce=b""):
+        """
+        WS/BS 帧加密用的有状态 CryptoBox（每方向独立实例）。
+
+        ``conn_nonce`` 是客户端在 WS 握手中给出的 16 字节随机数；v2 会话必须提供，
+        双方据此派生本连接专用密钥，避免重连时复用同一把钥匙流（两次一密）。
+        不传时只用于 v1 兼容路径（浏览器/旧客户端）。
+        """
         with self._lock:
             rec = self.v2.get(token or "")
         if rec:
-            return hs_crypto.HsCrypto(
+            if not conn_nonce:
+                raise hs_crypto.CryptoError("v2 会话缺少连接随机数")
+            key, nonce = hs_crypto.derive_conn_material(
                 hs_crypto.b64url_decode(rec["key"]),
-                hs_crypto.b64url_decode(rec["nonce"]))
+                hs_crypto.b64url_decode(rec["nonce"]),
+                conn_nonce)
+            return hs_crypto.HsCrypto(key, nonce)
         raw = token.encode("utf-8") if isinstance(token, str) else (token or b"")
-        return hs_crypto.HsCrypto(
-            hs_crypto.hkdf_like(raw, b"hs-frame-key"),
-            hs_crypto.hkdf_like(raw, b"hs-frame-nonce", length=16))
+        key = hs_crypto.hkdf_like(raw, b"hs-frame-key")
+        nonce = hs_crypto.hkdf_like(raw, b"hs-frame-nonce", length=16)
+        if conn_nonce:
+            key, nonce = hs_crypto.derive_conn_material(key, nonce, conn_nonce)
+        return hs_crypto.HsCrypto(key, nonce)
 
     def record_for_token(self, token):
         with self._lock:
@@ -695,7 +750,8 @@ class LinkService:
         self._clipboard_thread = None
         self._clipboard_running = False
         self._keepalive_running = False
-        self.clipboard_sync_enabled = True
+        # 隐私默认值：剪贴板同步默认关闭（与 PRIVACY.md / 设置页一致）
+        self.clipboard_sync_enabled = False
 
         # 防回环：记录最近一次由"外部来源"写入剪贴板的内容
         self._last_from_phone = None
@@ -739,15 +795,20 @@ class LinkService:
     # ---------- 基础 ----------
 
     def _load_or_make_device_id(self):
-        path = os.path.join(os.environ.get("USERPROFILE", os.environ.get("TEMP", ".")),
-                            "CleanMasterBackup", "link_device_id.txt")
+        path = os.path.join(_app_state_dir(), "link_device_id.txt")
+        legacy = _legacy_state_file("link_device_id.txt")
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            if os.path.exists(path):
-                with open(path, "r", encoding="utf-8") as f:
+            for candidate in (path, legacy):
+                if not candidate or not os.path.exists(candidate):
+                    continue
+                with open(candidate, "r", encoding="utf-8") as f:
                     v = f.read().strip()
-                    if v:
-                        return v
+                if v:
+                    if candidate != path:
+                        with open(path, "w", encoding="utf-8") as f:
+                            f.write(v)
+                    return v
             v = uuid.uuid4().hex
             with open(path, "w", encoding="utf-8") as f:
                 f.write(v)
@@ -1640,21 +1701,25 @@ class LinkService:
 
     # ---------- WebSocket ----------
 
-    def _crypto_for_session(self, token, transport):
-        """为 WS/BS 会话构造独立 CryptoBox； BT 使用配对二维码里的 k/n"""
+    def _crypto_for_session(self, token, transport, conn_nonce=b""):
+        """为 WS/BS 会话构造独立 CryptoBox；BT 使用配对二维码里的 k/n"""
         if transport == "bt":
             bt = self.bluetooth
             rec = getattr(bt, "pairing", None) if bt is not None else None
             if rec and rec.get("key") and rec.get("nonce"):
+                if not conn_nonce:
+                    raise hs_crypto.CryptoError("蓝牙会话缺少连接随机数")
                 mat = hs_crypto.derive_pair_material(
                     rec.get("token") or token, rec["key"], rec["nonce"],
                     rec.get("udp_secret", ""))
-                return hs_crypto.HsCrypto(mat["frame_key"], mat["frame_nonce"])
+                key, nonce = hs_crypto.derive_conn_material(
+                    mat["frame_key"], mat["frame_nonce"], conn_nonce)
+                return hs_crypto.HsCrypto(key, nonce)
             return None
-        return self.pairing.frame_crypto_for_token(token)
+        return self.pairing.frame_crypto_for_token(token, conn_nonce)
 
     def attach_session(self, session: WebSocketSession, token="", device=None,
-                       transport="wifi", device_id=""):
+                       transport="wifi", device_id="", conn_nonce=b""):
         """
         接管一条刚完成握手的 WebSocket 连接。
 
@@ -1669,8 +1734,18 @@ class LinkService:
 
         ``device_id`` 来自握手头 ``X-HS-Device``：有值时在欢迎阶段绑定/更新
         信任库，并把 ID 记到会话与 token 上（后续 HTTP 请求据此校验）。
+
+        ``conn_nonce`` 来自握手头 ``X-HS-Conn-Nonce``（16 字节）：v2/蓝牙会话
+        必须提供，用于派生本条连接专用的帧密钥，避免跨连接钥匙流复用。
         """
-        crypto = self._crypto_for_session(token, transport)
+        try:
+            crypto = self._crypto_for_session(token, transport, conn_nonce)
+        except hs_crypto.CryptoError:
+            try:
+                session.close(4003, "connection nonce required")
+            except Exception:
+                pass
+            return False
         if crypto is None and not self.allow_legacy:
             # 没有会话密钥：拒绝明文连接（v1 只允许显式 allow_legacy）
             try:

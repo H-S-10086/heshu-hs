@@ -16,7 +16,7 @@
 | 监听 TCP 8080 | 文件传输 + WebSocket 协同服务（未开启协同时不监听） | ✅ 默认不监听，需手动"开启协同服务" |
 | 监听 UDP 47777 | 局域网设备发现广播 | ✅ 同上 |
 | 写 `%LOCALAPPDATA%\HeShuHS` | 配置 / 日志 / 隔离区 / 历史 | ⚠️ 可用便携版改写路径 |
-| 写 `%USERPROFILE%\CleanMasterBackup` | 注册表、启动项、hosts 备份 | ✅ 不执行相关功能则不写 |
+| 写 `%LOCALAPPDATA%\HeShuHS\backups` | 注册表、启动项、hosts 备份 | ✅ 不执行相关功能则不写 |
 | 创建计划任务 | 「自动清理」，仅在你主动创建时 | ✅ 默认无 |
 | 修改注册表 | 仅注册表清理 / 右键菜单 / 关联项 | ✅ 均可关闭或不使用 |
 | 提权 | 启动时通过 UAC 获取管理员权限 | ⚠️ 系统级功能需要；拒绝 UAC 则无法运行 |
@@ -39,14 +39,14 @@
 ## 2. 静默安装与卸载
 
 ```bat
-:: 静默安装（默认当前用户，Program Files 需管理员）
-合枢HS_安装包.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="C:\temp\hs-install.log"
+:: 静默安装（Release 附件名为 ASCII；默认当前用户，Program Files 需管理员）
+heshu-hs-3.0.0-windows-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="C:\temp\hs-install.log"
 
 :: 指定安装目录
-合枢HS_安装包.exe /VERYSILENT /DIR="D:\Apps\HeShuHS"
+heshu-hs-3.0.0-windows-setup.exe /VERYSILENT /DIR="D:\Apps\HeShuHS"
 
 :: 不创建桌面图标（跳过 desktopicon 任务）
-合枢HS_安装包.exe /VERYSILENT /MERGETASKS="!desktopicon"
+heshu-hs-3.0.0-windows-setup.exe /VERYSILENT /MERGETASKS="!desktopicon"
 
 :: 静默卸载
 "%ProgramFiles%\合枢HS\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
@@ -69,7 +69,7 @@
 **分发建议**：
 
 - 用 Intune / SCCM / PDQ Deploy 推送 `.exe` 时，命令写
-  `合枢HS_安装包.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="%TEMP%\hs.log"`。
+  `heshu-hs-3.0.0-windows-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="%TEMP%\hs.log"`。
 - 校验：部署前用 `Get-FileHash` 比对 Release 的 `SHA256SUMS`，
   并在内部软件库记录 SBOM（`sbom.cdx.json`）哈希，便于资产盘点。
 - 若企业禁用未签名二进制：3.0 的发布产物可能未签名（见 Release Notes），
@@ -146,7 +146,7 @@ Copy-Item "$src\*.log" $dst -Force
 
 ```powershell
 Remove-Item "$env:LOCALAPPDATA\HeShuHS" -Recurse -Force          # 配置/日志/隔离区
-Remove-Item "$env:USERPROFILE\CleanMasterBackup" -Recurse -Force  # 清理备份（不可恢复）
+Remove-Item "$env:LOCALAPPDATA\HeShuHS\backups" -Recurse -Force  # 清理备份（不可恢复）
 schtasks /Delete /TN "合枢HS-自动清理" /F                     # 计划任务
 reg delete "HKCU\Software\Classes\*\shell\HeShuSendToPhone" /f     # 右键菜单（3.0 卸载会自动删）
 ```

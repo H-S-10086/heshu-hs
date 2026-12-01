@@ -74,15 +74,15 @@ jobs:
       - name: PyInstaller 打包
         run: python -m PyInstaller "合枢HS.spec" --noconfirm
 
-      - name: Android 构建烟测（未注入签名密钥时使用临时开发密钥）
+      - name: Android 构建烟测
         shell: bash
         env:
-          HS_KEYSTORE: ${{ secrets.HS_KEYSTORE }}
-          HS_KS_PASS: ${{ secrets.HS_KS_PASS || 'cleanmaster' }}
-          HS_KS_ALIAS: ${{ secrets.HS_KS_ALIAS || 'cleanmaster' }}
+          HS_KEYSTORE_B64: ${{ secrets.HS_KEYSTORE_B64 }}
+          HS_KS_PASS: ${{ secrets.HS_KS_PASS }}
+          HS_KS_ALIAS: ${{ secrets.HS_KS_ALIAS }}
         run: |
-          if [ -z "$HS_KEYSTORE" ]; then
-            echo "::notice title=Android 签名::未注入发布签名密钥（HS_KEYSTORE），build_apk.py 会生成一次性开发密钥用于签名；本次产物仅作烟测，不可作为发布包。"
+          if [ -z "${HS_KEYSTORE_B64:-}" ]; then
+            echo "::notice title=Android 签名::未配置官方签名密钥，本次构建 io.heshu.hs.dev 开发包（公开开发密钥），不可作为官方发布包。"
           fi
           if [ -z "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}" ] || [ ! -f "$ANDROID_SDK_ROOT/build-tools/34.0.0/apksigner.bat" ]; then
             echo "::notice title=Android SDK::runner 缺少 Android SDK Platform 34 / Build-Tools 34.0.0，跳过 APK 构建烟测。"

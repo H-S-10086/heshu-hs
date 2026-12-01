@@ -45,7 +45,7 @@ python -m unittest discover -s tests -v
 ## 2. 品牌与文案
 
 - [ ] 对外文案统一为「合枢 HS」，无残留 `CleanMaster` / 旧口号
-- [ ] 技术兼容说明只保留必要旧名：数据目录 `%USERPROFILE%\CleanMasterBackup`；
+- [ ] 技术兼容说明只保留必要旧名：旧数据目录仅作一次性迁移读取；
       exe / 安装目录 / 计划任务 / APK 均已切换为 `合枢HS.exe`、
       `%ProgramFiles%\合枢HS`、`合枢HS-自动清理`、`android/合枢HS.apk`
 - [ ] `installer.iss`：`AppName=合枢 HS`、`AppPublisher=H-S-10086`、`AppPublisherURL` 指向仓库
@@ -100,11 +100,14 @@ python -m unittest discover -s tests -v
 
 ## 6. 签名与供应链
 
-- [ ] 安装包使用发布证书做 **Authenticode** 签名；记录证书 SHA-256 指纹到 Release Notes
-- [ ] `Get-AuthenticodeSignature` 状态为 `Valid`（未签名版本需在 Release Notes 说明原因）
-- [ ] APK 使用**固定发布密钥**签名（`apksigner verify --print-certs` 指纹与上次发布一致）
-- [ ] 未使用一次性开发密钥（`HS_KEYSTORE` 未注入时 CI 产物禁止发布）
-- [ ] 签名材料未入库：`git ls-files | grep -Ei '\.(keystore|jks|p12|pfx|pem)$'` 为空
+- [ ] Windows 产物如需 Authenticode：使用发布证书签名并记录指纹；当前版本可未签名，
+      但必须在 Release Notes 说明（`NotSigned`）
+- [ ] APK 由 **私有发布密钥** 签名：CI 已配置 Secrets `HS_KEYSTORE_B64` / `HS_KS_PASS`
+- [ ] `apksigner verify --print-certs` 的 SHA-256 与 `SECURITY.md` 官方指纹一致
+- [ ] `android/APK-CERT-SHA256.txt` 已作为 Release 附件上传
+- [ ] 未把开发包当官方包：官方 APK 包名为 `io.heshu.hs`；`io.heshu.hs.dev` 仅用于烟测
+- [ ] 私钥材料未入库：`git ls-files | grep -Ei '\.(keystore|jks|p12|pfx|pem)$'`
+      仅允许公开开发密钥 `android/keystore/heshu-dev.jks`
 - [ ] gitleaks 工作流通过
 - [ ] CodeQL 工作流通过（无 high/critical）
 - [ ] SBOM 与产物哈希已上传到 Release
@@ -146,7 +149,8 @@ apksigner verify --print-certs .\android\合枢HS.apk
 ### 7.4 GitHub Releases
 
 - [ ] Tag：`v3.0.0`（与 `version.py` 一致）
-- [ ] 附件：`合枢HS_安装包.exe`、`合枢HS.apk`、`SHA256SUMS`、`sbom.cdx.json`、源码 zip
+- [ ] 附件：`heshu-hs-<版本>-windows-setup.exe`、`heshu-hs-<版本>-android.apk`、
+      `APK-CERT-SHA256.txt`、`SHA256SUMS`、`sbom.cdx.json`、源码 zip
 - [ ] Release Notes 由 `CHANGELOG.md` 顶部条目生成，**必须包含 Android 卸载重装提示**
 - [ ] 标记 `Latest`
 

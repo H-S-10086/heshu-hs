@@ -61,8 +61,8 @@ sequenceDiagram
     L->>L: 校验 MAC、版本、私有地址
     L-->>A: UDP CONNECT_ACCEPT {v:2, grant_code, mac}   %% 不含 token
     A->>W: GET /ws  Upgrade
-    Note over A,W: Header: X-Transfer-Token / X-HS-Device / X-HS-Client
-    W->>W: token → TTL → IP 绑定 → 设备绑定
+    Note over A,W: Header: X-Transfer-Token / X-HS-Device / X-HS-Client / X-HS-Conn-Nonce
+    W->>W: token → TTL → IP 绑定 → 设备绑定 → 连接随机数
     W-->>A: welcome {v:2, proto:2, server, caps:[...]}
     A->>W: device_hello {device_id, name, app_version}   %% 3.x 扩展
     W-->>A: hello_ack {trusted:true, permissions:{...}}
@@ -73,7 +73,8 @@ sequenceDiagram
 - **token 不经 UDP**。`CONNECT_ACCEPT` 只给一次性 `grant_code`（60 s TTL），
   Android 用 `/api/pair` 换 token；二维码流程则直接带 token，跳过此步。
 - 握手头是**明文 HTTP 头**（含 `X-Transfer-Token`）。局域网内可被看到，
-  所以 token 必须短 TTL + IP 绑定；这也是"不要在公共 Wi-Fi 用"的原因。
+  因此 token 首次使用绑定源 IP（同 /24）+ 可选设备 ID 绑定；这也是"不要在公共 Wi-Fi 用"的原因。
+  token 本身长期有效，泄露后请立即在「已配对设备」移除。
 - `welcome.caps` 是能力位数组，用于**优雅降级**：对端不支持某能力时不发对应消息。
 
 ---
@@ -99,6 +100,23 @@ tag        = HMAC_SHA256(key, "HS-MAC|" + nonce + seq_be8 + ciphertext)[:16]
 - 接收端 `seq != expected` → 立即断连（防重放/乱序）；
 - tag 用**常量时间比较**；
 - 解码失败 / 长度 < 25 → `CryptoError` → 断连。
+
+#### 4.1.1 每连接密钥派生（防钥匙流复用）
+
+二维码里的 `k/n` 是长期凭据。若每条连接都直接用它并从 `seq=1` 起加密，
+重连会复用同一把钥匙流（两次一密）。因此 v2 客户端**必须**在 WS/蓝牙握手时
+生成 16 字节随机 `X-HS-Conn-Nonce`（b64url 无填充），双方按下面派生：
+
+```text
+conn_key    = HKDF(frame_key,    "hs-conn-key|"   || conn_nonce, 32)
+conn_nonce' = HKDF(frame_nonce,  "hs-conn-nonce|" || conn_nonce, 16)
+```
+
+- 后续 `stream/`seal/open` 全部使用 `conn_key / conn_nonce'`，seq 仍从 1 起；
+- 服务端收到 v2 token 但缺少 `X-HS-Conn-Nonce`：HTTP 返回 426（WS 4003），
+  不再退回旧派生；
+- 蓝牙通道同样要求该头，缺失直接 426；
+- 跨端固定向量见 `tests/test_fix_crypto.py` 与 `android/tests/HsCryptoTest.java`。
 
 ### 4.2 HTTP 请求签名
 

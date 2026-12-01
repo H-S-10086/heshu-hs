@@ -658,8 +658,13 @@ class NetworkEngine:
             return False, f'hosts 文件不存在：{_HOSTS_PATH}'
         try:
             if not backup_dir:
-                backup_dir = os.path.join(os.environ.get('USERPROFILE', ''),
-                                          'CleanMasterBackup', 'hosts')
+                try:
+                    import hs_config
+                    base = os.path.join(hs_config.backup_dir(), "hosts")
+                except Exception:
+                    base = os.path.join(os.environ.get('USERPROFILE', ''),
+                                        'HeShuHSBackup', 'hosts')
+                backup_dir = base
             os.makedirs(backup_dir, exist_ok=True)
             target = os.path.join(backup_dir,
                                   f'hosts_{datetime.now().strftime("%Y%m%d_%H%M%S")}.bak')

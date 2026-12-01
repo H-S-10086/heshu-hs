@@ -237,11 +237,11 @@ sequenceDiagram
 | `%LOCALAPPDATA%\HeShuHS\manifests\` | 清理清单 | 0600 | `undo_days`（默认 7 天） |
 | `%LOCALAPPDATA%\HeShuHS\quarantine\` | 隔离区文件 | 0600 | 7 天 / 20 GB 配额 |
 | `%LOCALAPPDATA%\HeShuHS\history.db` | 清理历史（sqlite） | 0600 | 滚动 |
-| `%LOCALAPPDATA%\HeShuHS\link_paired.json` | 配对设备 | 0600 | 直到移除 |
-| `%USERPROFILE%\CleanMasterBackup\` | 注册表/启动项/hosts 备份 | 用户 | 保留策略 + SHA-256 sidecar |
+| `%LOCALAPPDATA%\HeShuHS\link_paired.json` | 配对设备与 token（DPAPI 加密） | 0600 | 直到移除 |
+| `%LOCALAPPDATA%\HeShuHS\backups\` | 注册表/启动项/hosts 备份 | 用户 | 保留策略 + SHA-256 sidecar |
 
-**为什么目录名还是 `HeShuHS` / `CleanMasterBackup`**：升级兼容。改名会导致老用户配置丢失，
-收益只是"看起来干净"，不值得。
+**旧目录**：3.0 起所有新数据写入 `%LOCALAPPDATA%\HeShuHS`；旧版
+`%USERPROFILE%\CleanMasterBackup` 只做一次性迁移读取，不再写入。
 
 **原子写**：所有 JSON 通过 `hs_atomic.write_json`，避免断电产生半截文件。
 
@@ -301,7 +301,7 @@ android/
 ```text
 源码 → compileall + unittest（3.10/3.11/3.12）
      → PyInstaller（合枢HS.spec，onedir）→ dist/合枢HS/合枢HS.exe
-     → android/build_apk.py → android/合枢HS.apk
+     → android/build_apk.py → android/合枢HS.apk（官方密钥）/ 合枢HS-dev.apk（开发密钥）
      → Inno Setup（installer.iss）→ installer_output/合枢HS_安装包.exe
      → tools/gen_sbom.py → sbom.cdx.json
      → tools/release.py → zip + SHA256SUMS + 发布清单

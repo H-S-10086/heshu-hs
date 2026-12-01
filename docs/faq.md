@@ -200,7 +200,8 @@ Windows 的蓝牙 SDP 记录只存在于当前进程。关蓝牙、拔适配器�
 ### 卸载会不会留下垃圾？
 
 程序文件按清单删除；以下数据**故意保留**（避免误删你的备份）：
-`%LOCALAPPDATA%\HeShuHS`、`%USERPROFILE%\CleanMasterBackup`、计划任务。
+`%LOCALAPPDATA%\HeShuHS`（含历史/备份/日志）与计划任务；旧版
+`%USERPROFILE%\CleanMasterBackup` 仅在你从旧版本升级时可能存在，可手动删除。
 完整清单见 [用户手册](user-guide.md#6-卸载与数据)。
 
 ### 有没有便携版？

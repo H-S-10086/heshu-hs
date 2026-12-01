@@ -37,7 +37,7 @@ class TempHomeCase(unittest.TestCase):
     """把配置目录搬到临时目录的基类。"""
 
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.home = self._tmp.name
         self._old_env = {key: os.environ.get(key) for key in _ENV_KEYS}
         for key in _ENV_KEYS:
@@ -446,7 +446,7 @@ class ShellMenuTest(unittest.TestCase):
 
     def setUp(self):
         self.fake = _FakeRegistry()
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.exe = os.path.join(self._tmp.name, "heshu.exe")
         with open(self.exe, "wb") as handle:
             handle.write(b"MZ")

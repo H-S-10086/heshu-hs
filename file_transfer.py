@@ -1120,21 +1120,36 @@ class TransferEngine:
 
     @staticmethod
     def _settings_path():
-        """接收目录等设置存放位置（与配对数据同级，避免写进接收目录）"""
-        base = os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")),
-                            "CleanMasterBackup")
+        """接收目录等设置存放位置（%LOCALAPPDATA%\\HeShuHS，与配对数据同级）"""
+        try:
+            import hs_config
+            base = hs_config.state_dir()
+        except Exception:
+            base = os.path.join(
+                os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+                "HeShuHS")
         return os.path.join(base, "transfer_settings.json")
+
+    @staticmethod
+    def _legacy_settings_path():
+        """旧品牌目录：只读兼容，不再写入"""
+        return os.path.join(
+            os.environ.get("USERPROFILE", os.path.expanduser("~")),
+            "CleanMasterBackup", "transfer_settings.json")
 
     def _load_saved_dir(self):
         """读取上次选择的接收目录；目录不存在时回退默认目录"""
-        try:
-            with open(self._settings_path(), "r", encoding="utf-8") as f:
-                data = json.load(f)
-            saved = (data.get("save_dir") or "").strip()
-            if saved and os.path.isdir(saved):
-                return saved
-        except Exception:
-            pass
+        for path in (self._settings_path(), self._legacy_settings_path()):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                saved = (data.get("save_dir") or "").strip()
+                if saved and os.path.isdir(saved):
+                    if path != self._settings_path():
+                        self._save_saved_dir()      # 迁移到新目录
+                    return saved
+            except Exception:
+                continue
         return ""
 
     def _save_saved_dir(self):
@@ -2296,6 +2311,25 @@ class _TransferHandler(BaseHTTPRequestHandler):
                              "needPair": True}, 403)
             return
 
+        # 每连接随机数：双方据此派生本连接专用帧密钥，避免重连复用钥匙流。
+        conn_nonce = b""
+        raw_conn_nonce = (self.headers.get("X-HS-Conn-Nonce") or "").strip()
+        if raw_conn_nonce:
+            try:
+                conn_nonce = hs_crypto.b64url_decode(raw_conn_nonce)
+            except Exception:
+                self._send_json({"error": "连接随机数格式错误"}, 400)
+                return
+            if len(conn_nonce) != 16:
+                self._send_json({"error": "连接随机数必须是 16 字节"}, 400)
+                return
+        v2_record = link.pairing.record_for_token(token)
+        if v2_record and not conn_nonce:
+            # 旧客户端不带连接随机数：拒绝建立加密会话，避免钥匙流跨连接复用。
+            self._send_json({"error": "客户端版本过旧，请升级 App 后重新连接",
+                             "needUpdate": True}, 426)
+            return
+
         # 设备绑定放在握手前：101 响应里带上绑定结果，手机可据此提示"信任状态"
         bound = self._bind_device(token)
         session = perform_handshake(
@@ -2304,7 +2338,8 @@ class _TransferHandler(BaseHTTPRequestHandler):
         if session is None:
             return
         self.close_connection = True
-        link.attach_session(session, token, device_id=device_id)
+        link.attach_session(session, token, device_id=device_id,
+                            conn_nonce=conn_nonce)
 
     def do_POST(self):
         if not self._client_ok():

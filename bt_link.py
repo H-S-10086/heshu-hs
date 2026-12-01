@@ -804,6 +804,24 @@ class BluetoothLink:
                 _send_all(client, b"HTTP/1.1 400 Bad Request\r\n"
                                   b"Content-Length: 0\r\nConnection: close\r\n\r\n")
                 return
+            # 每连接随机数必须在 101 之前校验；缺失/非法直接拒绝，避免钥匙流复用。
+            conn_nonce = b""
+            raw_conn_nonce = (headers.get("x-hs-conn-nonce") or "").strip()
+            if raw_conn_nonce:
+                try:
+                    conn_nonce = hs_crypto.b64url_decode(raw_conn_nonce)
+                except Exception:
+                    _send_all(client, b"HTTP/1.1 400 Bad Request\r\n"
+                                      b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+                    return
+                if len(conn_nonce) != 16:
+                    _send_all(client, b"HTTP/1.1 400 Bad Request\r\n"
+                                      b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+                    return
+            if not conn_nonce:
+                _send_all(client, b"HTTP/1.1 426 Upgrade Required\r\n"
+                                  b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+                return
             accept = compute_accept(key)
             response = (
                 "HTTP/1.1 101 Switching Protocols\r\n"
@@ -819,7 +837,8 @@ class BluetoothLink:
                                        client_addr=(remote, 0))
             session.meta["transport"] = "bt"
             self.service.attach_session(session, token="", device=device,
-                                        transport="bt")
+                                        transport="bt",
+                                        conn_nonce=conn_nonce)
         except Exception:
             pass
         finally:

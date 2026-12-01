@@ -90,7 +90,7 @@
 | 项 | 内容 |
 | --- | --- |
 | 收集什么 | 设备显示名、局域网 IP、设备 ID 哈希、最后在线时间、权限位 |
-| 存储位置 | PC：`%LOCALAPPDATA%\HeShuHS\`（`link_paired.json` 等，权限 0600）；Android：应用私有目录 |
+| 存储位置 | PC：`%LOCALAPPDATA%\HeShuHS\link_paired.json`（**DPAPI 加密**，权限 0600）；Android：应用私有目录 |
 | 保留期 | 直到你手动移除设备；配对凭据长期有效，不再按小时过期 |
 | 撤回 | PC 端"已配对设备 → 移除"；Android 端"解除绑定"。移除后 1 秒内关闭所有通道 |
 | 明文风险 | 原始 `ANDROID_ID` 不存储、不上传；仅存 SHA-256 前 16 字节 |
@@ -139,11 +139,13 @@ GDPR 要求 1 个月，此处取更严格者）。
 | 数据 | 位置 | 卸载是否删除 | 手动删除方式 |
 | --- | --- | --- | --- |
 | 配置 / 历史 / 日志 | `%LOCALAPPDATA%\HeShuHS` | ❌ 保留 | 删除整个目录 |
-| 清理备份 | `%USERPROFILE%\CleanMasterBackup` | ❌ 保留（安全考虑） | 确认无需恢复后删除 |
+| 清理备份（注册表/hosts/右键菜单） | `%LOCALAPPDATA%\HeShuHS\backups` | ❌ 保留（安全考虑） | 确认无需恢复后删除 |
+| 旧版遗留目录（仅升级前存在） | `%USERPROFILE%\CleanMasterBackup` | ❌ 保留 | 确认已迁移/无需恢复后手动删除 |
 | 自动清理计划任务 | `合枢HS-自动清理` | ❌ 保留 | `schtasks /Delete /TN "合枢HS-自动清理" /F` |
 | 安装目录内程序文件 | `%ProgramFiles%\合枢HS` | ✅ 按清单删除 | — |
 
-> 目录名保留旧品牌是为了**兼容升级**，不影响数据处理方式。
+> 3.0 起配对/设置/备份统一写入 `%LOCALAPPDATA%\HeShuHS`；旧版
+> `%USERPROFILE%\CleanMasterBackup` 只做一次性迁移读取，新数据不再写入。
 
 ## 7. 跨境传输
 
@@ -152,9 +154,13 @@ GDPR 要求 1 个月，此处取更严格者）。
 
 ## 8. 数据安全措施
 
-- 传输：局域网内业务帧加密 + MAC；UDP 消息带 HMAC；HTTP 敏感接口带请求签名。
-- 存储：配置文件权限 0600（仅当前用户可读写）；不存明文 token。
-- 权限：安装器与程序均要求管理员权限，程序启动时通过 UAC 提权（系统级功能需要）。
+- 传输：局域网内业务帧加密 + MAC；UDP 消息带 HMAC；HTTP 敏感接口带请求签名；
+  每条连接使用独立随机数派生帧密钥，重连不复用钥匙流。
+- 存储：配对 token 与会话密钥经 **Windows DPAPI** 加密后落盘
+  （`%LOCALAPPDATA%\HeShuHS\link_paired.json`，权限 0600），不存明文；
+  其余配置/历史也仅保存在本机。
+- 权限：安装器与程序均要求管理员权限，程序启动时通过 UAC 提权（系统级功能需要）；
+  最小权限拆分方案见 ADR-0003，尚未在 3.0 实现。
 - 供应链：发布产物提供 SHA256 + SBOM，可选 Authenticode 签名（见 `SECURITY.md`）。
 - 详见 [威胁模型](docs/threat-model.md)。
 

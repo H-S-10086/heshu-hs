@@ -33,7 +33,7 @@ class TempHomeCase(unittest.TestCase):
     """把三套状态目录整体搬到 tempfile。"""
 
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.home = self._tmp.name
         self._old_env = {key: os.environ.get(key) for key in _ENV_KEYS}
         for key in ("LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP"):

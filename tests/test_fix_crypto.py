@@ -56,6 +56,42 @@ class CryptoPrimitiveTest(unittest.TestCase):
         with self.assertRaises(hc.CryptoError):
             hc.b64url_decode("not@base64")
 
+    def test_conn_material_fixed_vector(self):
+        """跨端契约：Java HsCrypto.deriveConnection 必须得到相同结果"""
+        key = bytes(range(32))
+        nonce = bytes(range(16))
+        conn = bytes(range(16, 32))
+        ck, cn = hc.derive_conn_material(key, nonce, conn)
+        self.assertEqual(
+            ck.hex(),
+            "a29534f7269f489b6d2ab427b026d2f47c35a106c66e4641c7fcce167f4fa88c")
+        self.assertEqual(cn.hex(), "d49a15f70636542fd9ba0a0913931171")
+        self.assertEqual(
+            hc.seal_bytes(b"hello", ck, cn, 1).decode(),
+            "AAAAAAAAAAFCYxJsG9Sy1AAZk9WHD7NGGb_cL24")
+
+    def test_conn_material_isolates_reconnects(self):
+        """同一二维码重连时，不同 conn_nonce 不得复用同一把钥匙流"""
+        key = bytes(range(32))
+        nonce = bytes(range(16))
+        a = hc.derive_conn_material(key, nonce, bytes(16))
+        b = hc.derive_conn_material(key, nonce, bytes([1] * 16))
+        self.assertNotEqual(a[0], b[0])
+        self.assertNotEqual(a[1], b[1])
+        box_a = hc.HsCrypto(*a)
+        box_b = hc.HsCrypto(*b)
+        wire = box_a.seal("同一段明文")
+        self.assertNotEqual(wire, box_b.seal("同一段明文"))
+        with self.assertRaises(hc.CryptoError):
+            box_b.open(wire)      # 派生材料不同：tag 必须失败
+
+    def test_conn_material_requires_16_byte_nonce(self):
+        key = bytes(range(32))
+        nonce = bytes(range(16))
+        for bad in (b"", b"123456789012345", bytes(17)):
+            with self.assertRaises(hc.CryptoError):
+                hc.derive_conn_material(key, nonce, bad)
+
     def test_seal_open_roundtrip(self):
         box = hc.HsCrypto(self.key, self.nonce)
         for obj in ({"type": "ping"}, {"type": "text", "text": "中文和 emoji"},

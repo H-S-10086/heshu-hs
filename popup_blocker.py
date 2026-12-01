@@ -143,23 +143,37 @@ class PopupBlocker:
     # ---------- 规则持久化 ----------
 
     def _rules_file(self):
-        base = os.path.join(os.environ.get("USERPROFILE", ""), "CleanMasterBackup")
+        try:
+            import hs_config
+            base = hs_config.state_dir()
+        except Exception:
+            base = os.path.join(os.environ.get("USERPROFILE", ""), "HeShuHS")
         try:
             os.makedirs(base, exist_ok=True)
         except Exception:
             base = os.environ.get("TEMP", "")
         return os.path.join(base, "popup_rules.json")
 
+    @staticmethod
+    def _legacy_rules_file():
+        return os.path.join(os.environ.get("USERPROFILE", ""),
+                            "CleanMasterBackup", "popup_rules.json")
+
     def load_rules(self):
         """加载规则；文件不存在时使用默认示例规则"""
         path = self._rules_file()
         self.rules = []
+        legacy = self._legacy_rules_file()
+        if not os.path.exists(path) and os.path.exists(legacy):
+            path = legacy          # 旧品牌目录一次性迁移
         if os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 if isinstance(data, list):
                     self.rules = [r for r in data if isinstance(r, dict) and r.get("keyword")]
+                    if path == legacy:
+                        self.save_rules()
                     return
             except Exception:
                 pass

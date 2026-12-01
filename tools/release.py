@@ -43,6 +43,7 @@ ARTIFACT_PATTERNS = (
     "installer_output/*.exe",
     "dist/合枢HS/*.exe",
     "android/*.apk",
+    "android/APK-CERT-SHA256.txt",
     "sbom.cdx.json",
 )
 
@@ -128,11 +129,11 @@ def build_manifest(tests_ok, tests_note, items, zip_path):
             for p, sha in items
         ],
         "manual_steps": [
-            "用发布证书对 dist/*.exe 与 installer_output/*.exe 做 Authenticode 签名，并记录证书指纹",
-            "确认 android/*.apk 使用仓库内固定的 android/keystore/heshu-dev.jks 签名，"
-            "与上一版保持一致（可直接覆盖安装，无需卸载）",
-            "把 SHA256SUMS / sbom.cdx.json / RELEASE_MANIFEST 一并上传到 Release",
-            "按 CHANGELOG 顶部条目撰写 Release Notes（Android 同一签名可直接覆盖升级）",
+            "用发布证书对 dist/*.exe 与 installer_output/*.exe 做 Authenticode 签名，并记录证书指纹（当前版本暂未签名）",
+            "确认 android/*.apk 为官方包（io.heshu.hs），由 CI Secrets HS_KEYSTORE_B64/HS_KS_PASS "
+            "注入的私有密钥签名；公开开发密钥只用于 io.heshu.hs.dev",
+            "把 SHA256SUMS / sbom.cdx.json / APK-CERT-SHA256.txt / RELEASE_MANIFEST 一并上传到 Release",
+            "按 CHANGELOG 顶部条目撰写 Release Notes（Android 同一官方签名可直接覆盖升级）",
             "在 README 与 docs/index.md 确认版本行已随 version.py 更新",
         ],
     }

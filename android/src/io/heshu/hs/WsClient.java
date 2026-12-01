@@ -78,10 +78,20 @@ public class WsClient {
     private volatile boolean closed = false;
     /** v2 会话帧加密器：握手成功后所有文本 JSON 帧 seal/open；二进制 PCM 不加密 */
     private volatile HsCrypto crypto;
+    /** 二维码里的长期帧密钥；握手时用连接随机数派生本连接专用密钥 */
+    private byte[] baseKey;
+    private byte[] baseNonce;
 
-    /** 由 LinkService 在握手成功后注入（key/nonce 来自二维码，不做兼容双轨） */
+    /**
+     * 由 LinkService 在握手前注入（key/nonce 来自二维码）。
+     * 真正的 CryptoBox 在握手时由 deriveConnection 派生，避免跨连接复用钥匙流。
+     */
     public void enableCrypto(byte[] key, byte[] nonce) throws HsCrypto.CryptoError {
-        crypto = new HsCrypto(key, nonce);
+        if (key == null || nonce == null || key.length < 16 || nonce.length < 8) {
+            throw new HsCrypto.CryptoError("frame key/nonce too short");
+        }
+        baseKey = key.clone();
+        baseNonce = nonce.clone();
     }
 
     public WsClient(String host, int port, String path, Listener listener) {
@@ -179,6 +189,11 @@ public class WsClient {
         byte[] keyBytes = new byte[16];
         random.nextBytes(keyBytes);
         String key = Base64.encodeToString(keyBytes, Base64.NO_WRAP);
+        // 每连接随机数：双方据此派生本连接专用帧密钥，避免重连复用钥匙流。
+        byte[] connNonce = new byte[16];
+        random.nextBytes(connNonce);
+        String connHeader = "X-HS-Conn-Nonce: "
+                + HsCrypto.b64urlEncode(connNonce) + "\r\n";
 
         String hostHeader = streamMode ? "bluetooth" : hostHeader(host, port);
         String nameHeader = "";
@@ -198,6 +213,7 @@ public class WsClient {
                 + "Connection: Upgrade\r\n"
                 + "Sec-WebSocket-Key: " + key + "\r\n"
                 + "Sec-WebSocket-Version: 13\r\n"
+                + connHeader
                 + (token.isEmpty() ? "" : "X-Transfer-Token: " + token + "\r\n")
                 + idHeader
                 + nameHeader
@@ -234,6 +250,14 @@ public class WsClient {
         if (accept == null || !accept.equals(expect)) {
             closeQuietly();
             throw new IOException("Sec-WebSocket-Accept 校验失败");
+        }
+        if (baseKey != null) {
+            try {
+                crypto = HsCrypto.deriveConnection(baseKey, baseNonce, connNonce);
+            } catch (HsCrypto.CryptoError e) {
+                closeQuietly();
+                throw new IOException("会话密钥派生失败：" + e.getMessage());
+            }
         }
         listener.onOpen();
     }

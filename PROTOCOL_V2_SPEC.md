@@ -72,6 +72,28 @@ open(blob, expected_seq) -> plaintext
 - **所有 WS/BS 业务帧**（包括 `welcome`、`ping`、`pong`、`text`、`clipboard`、`notification`、`file`、`bt_file`、`mic_start`、`mic_ack`、`bye`、`kick`）的 JSON UTF-8 明文先 `seal` 后再作为帧载荷发送。接收端先 `open` 再 `json.loads`。
 - 握手阶段的控制头仍为明文 HTTP 头（含 `X-Transfer-Token`）。
 
+### 2.5 每连接密钥派生（必须）
+
+二维码内的 `key32 / nonce16` 是长期凭据。**禁止**在多条连接上直接复用同一组
+`key/nonce` 并从 `seq=1` 开始加密，否则构成两次一密（keystream reuse）。
+
+客户端在 WS/蓝牙升级请求中必须携带：
+
+```
+X-HS-Conn-Nonce: <b64url(16 字节随机数)>
+```
+
+双方按 HKDF-like（salt=`HeShuHS-v2-HKDF-SALT`）派生：
+
+```
+conn_key    = hkdf(frame_key,   b"hs-conn-key|"   + conn_nonce, 32)
+conn_nonce' = hkdf(frame_nonce, b"hs-conn-nonce|" + conn_nonce, 16)
+```
+
+- 之后的 `stream/seal/open` 使用 `conn_key / conn_nonce'`，`seq` 仍从 1 起；
+- 服务端对 v2 token 缺少该头时返回 426（蓝牙同样），不得回退旧派生；
+- 固定向量：`tests/test_fix_crypto.py`、`android/tests/HsCryptoTest.java`。
+
 ## 3. HTTP 请求签名
 
 适用路径：`/api/files`、`/api/messages`、`/api/text`、`/api/upload`、`/download/...`、`/api/preview/...`、`/api/revoke`、`/api/pair`（v2）。浏览器 UI 路径沿用原 PIN 机制。

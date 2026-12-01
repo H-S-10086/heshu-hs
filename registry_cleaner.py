@@ -835,9 +835,13 @@ class RegistryEngine:
         """
         try:
             if backup_dir is None:
-                backup_dir = os.path.join(
-                    os.path.expanduser("~"), "CleanMasterBackup", "registry"
-                )
+                try:
+                    import hs_config
+                    base = os.path.join(hs_config.backup_dir(), "registry")
+                except Exception:
+                    base = os.path.join(
+                        os.path.expanduser("~"), "HeShuHSBackup", "registry")
+                backup_dir = base
             os.makedirs(backup_dir, exist_ok=True)
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
 

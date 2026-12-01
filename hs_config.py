@@ -90,6 +90,11 @@ def default_path():
     return os.path.join(state_dir(), "config.json")
 
 
+def backup_dir():
+    """本机备份统一目录：%LOCALAPPDATA%\\HeShuHS\\backups"""
+    return os.path.join(state_dir(), "backups")
+
+
 class ConfigError(ValueError):
     """配置值非法。"""
 

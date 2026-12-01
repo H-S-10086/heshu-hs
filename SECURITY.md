@@ -34,14 +34,17 @@ PC 与 Android 必须成对升级：只有 PC 3.0.0 + Android 3.0.0 组合才被
 - 已知缓解方式（如有）
 - 是否已公开（如已在别处披露，请说明时间线）
 
-## 响应时限（SLA）
+## 响应目标（尽力而为，不构成 SLA）
 
-| 等级 | 定义 | 首次响应 | 修复目标 |
+本项目由个人维护，无法承诺具有法律约束力的固定时限。以下为**目标值**，
+会尽力遵守；安全修复优先于新功能。
+
+| 等级 | 定义 | 首次响应目标 | 修复目标 |
 | --- | --- | --- | --- |
-| P0 严重 | 未授权访问文件/麦克风、远程代码执行、密钥泄露 | 24 小时 | 72 小时出补丁 |
-| P1 高 | 绕过配对/鉴权、token 不失效、明文泄露会话密钥 | 48 小时 | 14 天 |
-| P2 中 | 本地权限提升、日志泄露敏感信息、路径穿越 | 5 个工作日 | 下一个 minor |
-| P3 低 | 需物理接触、理论可行但利用成本极高 | 10 个工作日 | 视排期 |
+| P0 严重 | 未授权访问文件/麦克风、远程代码执行、密钥泄露 | 48 小时 | 7 天 |
+| P1 高 | 绕过配对/鉴权、token 不失效、明文泄露会话密钥 | 5 个工作日 | 30 天 |
+| P2 中 | 本地权限提升、日志泄露敏感信息、路径穿越 | 10 个工作日 | 下一个 minor |
+| P3 低 | 需物理接触、理论可行但利用成本极高 | 视排期 | 视排期 |
 
 修复发布前请勿公开细节。修复版本发布后，会在 `CHANGELOG.md` 标注
 `Security` 小节，并按需申请 CVE 编号。致谢名单默认使用你的 GitHub ID，
@@ -61,9 +64,16 @@ PC 与 Android 必须成对升级：只有 PC 3.0.0 + Android 3.0.0 组合才被
 - **网络暴露面**：传输服务默认只接受局域网私有地址；跨网络访问默认关闭，开启后仍需有效凭据。
 - **权限**：安装器与程序均需要管理员权限，程序启动时通过 UAC 提权；
   这样系统级清理与服务操作不受限，代价是链路服务常驻高权限（残余风险见威胁模型 T7）。
+  这是当前版本明确接受的取舍，完整的最小权限拆分方案见
+  [ADR-0003](docs/adr/0003-tls-and-privilege-broker.md)，计划在 4.0 落地。
 - **删除安全**：路径护栏解析最终路径，拒绝 junction/符号链接逃逸与系统关键目录；
   清理走隔离区 + 清单，支持按批次回滚；中高风险项默认不勾选并要求二次确认。
-- **凭据存储**：Android `allowBackup=false`，避免备份导出凭据；PC 端配置文件权限 0600。
+- **凭据存储**：Android `allowBackup=false`，凭据用 AndroidKeyStore 加密；
+  PC 端配对状态（token / 会话密钥）使用 **Windows DPAPI** 加密后落盘，
+  文件权限 0600，位置 `%LOCALAPPDATA%\HeShuHS\link_paired.json`。
+- **帧密钥隔离**：二维码里的长期密钥不会直接用于第二条连接；客户端每次 WS 握手
+  生成 16 字节 `X-HS-Conn-Nonce`，双方 HKDF 派生本连接专用 key/nonce，
+  没有该随机数的 v2 客户端会被拒绝（426）。详见 [协议 §4](docs/protocol.md)。
 - **麦克风**：只做实时光传输，绝不落盘；接收端需二次确认。
 - **上传文件**：文件名做安全清洗，杜绝路径穿越；大小上限可配。
 
@@ -72,31 +82,44 @@ PC 与 Android 必须成对升级：只有 PC 3.0.0 + Android 3.0.0 组合才被
 
 ## 发布产物验证
 
-每个 Release 提供：
+每个 Release 提供（文件名使用 ASCII，避免下载端编码问题）：
 
 | 产物 | 说明 |
 | --- | --- |
-| `合枢HS_安装包.exe` | Windows 安装包（内置 APK） |
-| `合枢HS.apk` | Android 安装包 |
+| `heshu-hs-<版本>-windows-setup.exe` | Windows 安装包（内置同版本 APK） |
+| `heshu-hs-<版本>-android.apk` | Android 官方包（包名 `io.heshu.hs`，私有密钥签名） |
+| `APK-CERT-SHA256.txt` | 本次 APK 的签名证书 SHA-256 指纹（机器可读） |
 | `SHA256SUMS` | 每个分发文件的 SHA-256，格式 `<hash>  <filename>` |
 | `sbom.cdx.json` | CycloneDX 1.4 最小 SBOM（组件 + 哈希） |
+| `RELEASE_MANIFEST-<版本>.json` | 发布清单（构建来源、哈希、验证结果） |
+
+### Android 签名与指纹
+
+| 渠道 | 包名 | 签名密钥 | 证书 SHA-256 |
+| --- | --- | --- | --- |
+| 官方 Release / 商店 | `io.heshu.hs` | 私有发布密钥（GitHub Actions Secrets + 离线备份，**不入库**） | `B4:1A:F0:BF:FB:84:77:75:90:F1:E5:E0:98:A7:36:91:CE:D2:65:85:9A:2F:A6:94:E5:D9:F2:AE:95:A4:BA:A0` |
+| 源码自构建 / CI 烟测 | `io.heshu.hs.dev` | 仓库内公开开发密钥 `android/keystore/heshu-dev.jks` | `C9:B5:77:D4:8C:00:7B:35:EA:99:44:29:CA:23:50:A3:7E:6A:64:77:FA:D0:A5:36:97:2B:43:A0:9C:A6:81:E8` |
+
+- 开发包使用 `.dev` 包名，**不能**覆盖安装官方包，官方包也不能覆盖开发包；
+  两者的签名私钥不同，请勿混淆。
+- 3.0.0 早期 Release 曾使用公开开发密钥签署 `io.heshu.hs`；自 3.0.0 正式发布起
+  改为私有发布密钥。若你安装过早期开发包，需先卸载再安装官方包。
+- 核对方式：
+
+  ```powershell
+  & "$env:ANDROID_HOME\build-tools\34.0.0\apksigner.bat" verify --print-certs .\heshu-hs-3.0.0-android.apk
+  # 输出的 Signer #1 certificate SHA-256 digest 应与上表官方指纹一致
+  ```
 
 校验示例（Windows PowerShell）：
 
 ```powershell
-Get-FileHash .\合枢HS_安装包.exe -Algorithm SHA256
+Get-FileHash .\heshu-hs-3.0.0-windows-setup.exe -Algorithm SHA256
 # 与 SHA256SUMS 中的值逐字符比对（不区分大小写）
 ```
 
-**Authenticode**：3.0 起部分产物使用代码签名证书。校验方式：
-
-```powershell
-Get-AuthenticodeSignature .\合枢HS_安装包.exe | Format-List Status, SignerCertificate
-# Status 应为 Valid；未签名版本显示 NotSigned（属已知情况，请以 SHA256 为准）
-```
-
-证书指纹（SHA-256）会在 Release Notes 与 `docs/troubleshooting.md` 公布。
-**签名缺失不等于被篡改，但 SHA256 不匹配一定有问题**——请以 `SHA256SUMS` 为最终依据。
+**Authenticode**：Windows 产物当前未做 Authenticode 签名（`NotSigned` 属已知情况）。
+请以 `SHA256SUMS` + 本文指纹为最终依据；**SHA256 不匹配一定有问题**。
 
 ## 供应链
 
@@ -106,7 +129,10 @@ Get-AuthenticodeSignature .\合枢HS_安装包.exe | Format-List Status, SignerC
   用于应用内扫码（Apache-2.0），不使用 AndroidX / OkHttp。
   构建期依赖（PyInstaller、Inno Setup、JDK、Android SDK）版本在
   `RELEASE_CHECKLIST.md` 固定。
-- 发布密钥：不入库、不入包；`.gitignore` 排除 `*.keystore`、`*.jks`、`*.p12`、`*.pfx`。
+- 发布密钥：**官方私钥不入库、不入包**，只存于 GitHub Actions Secrets（`HS_KEYSTORE_B64`/
+  `HS_KS_PASS`）与维护者离线加密备份；仓库内的 `android/keystore/heshu-dev.jks`
+  是公开开发密钥，仅用于 `.dev` 包与本地构建，不能用于官方分发。
+  `.gitignore` 排除 `*.keystore`、`*.jks`、`*.p12`、`*.pfx`。
 - 可复现构建：源码 zip 由 `tools/build_package.py` 按相对路径排序生成，同输入同输出；
   APK 因签名时间戳不完全可复现，故 F-Droid 采用独立构建（见路线图）。
 
@@ -115,7 +141,8 @@ Get-AuthenticodeSignature .\合枢HS_安装包.exe | Format-List Status, SignerC
 1. 同一局域网内的被动监听者可以看到**设备名与 IP**（v2 的 UDP 发现为明文，仅带 HMAC 防篡改，
    不做加密）。这是可用性与隐私的取舍，已在隐私政策中披露。
 2. 配对二维码包含完整会话凭据，**拍照/截屏泄露等同于泄露会话**。请勿在公开场合展示。
-3. 具备本机管理员权限的攻击者可读取 `%LOCALAPPDATA%` 下的配置与历史——这是操作系统权限模型的
-   边界，不属于本产品可修复范围。
+3. 具备本机管理员权限的攻击者可以读取 `%LOCALAPPDATA%` 下的配置与历史；
+   配对凭据虽经 DPAPI 加密，但攻击者仍能以同一用户身份调用 DPAPI 解密。
+   这是操作系统权限模型的边界，不属于本产品可修复范围。
 4. 蓝牙应急通道依赖 Windows SDP 记录，进程重启后需重新开启；这属于平台限制。
 5. 未签名的构建产物会被 SmartScreen 提示，属于预期行为。
