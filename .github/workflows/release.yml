@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的 tag（必须已存在）"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 准备 Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: 安装 Android 34 平台与构建工具
+        shell: bash
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: 安装 PyInstaller
+        run: python -m pip install --upgrade pyinstaller
+
+      - name: 全量测试
+        run: python -m unittest discover -s tests -q
+
+      - name: 构建 Windows 主程序
+        run: python -m PyInstaller "合枢HS.spec" --noconfirm
+
+      - name: 构建 Android APK
+        run: python android/build_apk.py --clean
+
+      - name: 安装 Inno Setup 6
+        run: choco install innosetup -y --no-progress
+
+      - name: 构建 Windows 安装包
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) { throw "未找到 Inno Setup 6 的 ISCC.exe" }
+          & $iscc installer.iss
+
+      - name: 生成 SBOM 与校验和
+        run: |
+          python tools/gen_sbom.py --out sbom.cdx.json
+          python tools/release.py --skip-tests --no-zip
+
+      - name: 创建 GitHub Release 并上传产物
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { "${{ github.ref_name }}" }
+          $assets = @()
+          $assets += Get-ChildItem -Path installer_output -Filter *.exe -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
+          $assets += Get-ChildItem -Path android -Filter *.apk -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
+          $assets += (Resolve-Path "sbom.cdx.json").Path
+          $assets += (Resolve-Path "SHA256SUMS").Path
+          $assets += (Get-ChildItem -Path . -Filter "RELEASE_MANIFEST-*.json" | ForEach-Object { $_.FullName })
+          gh release create $tag @assets --title "合枢 HS $tag" --generate-notes --verify-tag
