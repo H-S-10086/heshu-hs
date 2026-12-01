@@ -252,7 +252,7 @@ class LicenseAndBrandTest(unittest.TestCase):
 
     def test_readme_has_open_source_sections(self):
         readme = _read("README.md")
-        for heading in ("为什么开源", "和 CCleaner / 360 有什么不同", "安装",
+        for heading in ("为什么开源", "安装",
                         "安全承诺", "架构", "参与贡献", "升级与兼容性"):
             self.assertIn(heading, readme, "README 缺少章节：" + heading)
 

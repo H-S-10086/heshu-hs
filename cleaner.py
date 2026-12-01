@@ -384,7 +384,7 @@ class CleanEngine:
         内存清理：对所有可访问的进程调用 EmptyWorkingSet，把各进程占用但闲置的
         物理内存（工作集）还给系统，从而增加可用物理内存。
 
-        这是内存清理工具的标准做法（与 CCleaner/ Wise 等同原理），而不是
+        这是内存清理工具的标准做法，而不是
         "把 MinWorkingSet 设为 1" 这种并不真正释放内存的无效写法。
 
         返回 {"success": bool, "freed_bytes": int, "processes": int, "message": str}
