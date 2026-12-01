@@ -59,6 +59,7 @@ REQUIRED_DOCS = (
     os.path.join("adr", "0001-open-source-license.md"),
     os.path.join("adr", "0002-custom-crypto.md"),
     os.path.join("adr", "0004-withdraw-old-releases.md"),
+    os.path.join("adr", "0005-key-rotation-and-history-rewrite.md"),
 )
 
 # 对外文案必须能点到的治理文件

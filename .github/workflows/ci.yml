@@ -76,19 +76,13 @@ jobs:
 
       - name: Android 构建烟测
         shell: bash
-        env:
-          HS_KEYSTORE_B64: ${{ secrets.HS_KEYSTORE_B64 }}
-          HS_KS_PASS: ${{ secrets.HS_KS_PASS }}
-          HS_KS_ALIAS: ${{ secrets.HS_KS_ALIAS }}
         run: |
-          if [ -z "${HS_KEYSTORE_B64:-}" ]; then
-            echo "::notice title=Android 签名::未配置官方签名密钥，本次构建 io.heshu.hs.dev 开发包（公开开发密钥），不可作为官方发布包。"
-          fi
           if [ -z "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}" ] || [ ! -f "$ANDROID_SDK_ROOT/build-tools/34.0.0/apksigner.bat" ]; then
             echo "::notice title=Android SDK::runner 缺少 Android SDK Platform 34 / Build-Tools 34.0.0，跳过 APK 构建烟测。"
             exit 0
           fi
-          python android/build_apk.py --clean
+          # 烟测使用 runner 本地临时开发密钥（~/.heshu），不接触官方发布密钥
+          python android/build_apk.py --clean --new-key
 
       - name: 安装 Inno Setup 6
         run: choco install innosetup -y --no-progress

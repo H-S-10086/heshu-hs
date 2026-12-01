@@ -50,7 +50,7 @@ EXCLUDE_FILE_PATTERNS = (
     "*.exe", "*.msi", "*.dll", "*.so", "*.dylib",
     "*.log", "*.tmp", "*.db", "*.sqlite", "*.sqlite3",
     "*.swp", "*.bak", "*.orig", ".DS_Store", "Thumbs.db", "desktop.ini",
-    ".dev_keystore_pass", ".env", "*.env",
+    ".heshu", "*.pass", ".env", "*.env",
     # 构建产物：校验和、SBOM、发布清单、APK 证书指纹
     "SHA256SUMS", "*.cdx.json", "RELEASE_MANIFEST-*.json",
     "APK-CERT-SHA256.txt",

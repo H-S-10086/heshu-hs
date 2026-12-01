@@ -24,6 +24,8 @@ env:
 jobs:
   release:
     runs-on: windows-latest
+    # 官方签名密钥只存放在 release 环境 Secrets，普通 CI / PR 无法读取
+    environment: release
     steps:
       - uses: actions/checkout@v4
 
@@ -76,13 +78,29 @@ jobs:
           HS_KS_ALIAS: ${{ secrets.HS_KS_ALIAS }}
         run: |
           if (-not $env:HS_KEYSTORE_B64 -or -not $env:HS_KS_PASS) {
-            throw "官方 Release 必须使用私有签名密钥：请配置仓库 Secrets HS_KEYSTORE_B64 与 HS_KS_PASS（可选 HS_KS_ALIAS）"
+            throw "官方 Release 必须使用私有签名密钥：请配置 release 环境 Secrets HS_KEYSTORE_B64 与 HS_KS_PASS（可选 HS_KS_ALIAS）"
           }
           python android/build_apk.py --clean 2>&1 | Tee-Object -FilePath apk-build.log
           if ($LASTEXITCODE -ne 0) {
             Get-Content apk-build.log -Tail 40 | ForEach-Object { Write-Host "::error::$_" }
             exit 1
           }
+
+      - name: 确认签名材料未落盘
+        shell: pwsh
+        run: |
+          $bad = Get-ChildItem -Path $PWD -Recurse -File -Include *.jks,*.keystore,*.p12,*.pfx,*.pass -ErrorAction SilentlyContinue
+          if ($bad) {
+            $bad | ForEach-Object { Write-Host "::error::签名材料残留在工作区：$($_.FullName)" }
+            exit 1
+          }
+          $tmp = Get-ChildItem -Path $env:RUNNER_TEMP -Recurse -File -Include *.jks,*.keystore -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like "*hs-release-ks-*" }
+          if ($tmp) {
+            $tmp | ForEach-Object { Write-Host "::error::临时签名密钥未被删除：$($_.FullName)" }
+            exit 1
+          }
+          Write-Host "签名材料未落盘"
 
       - name: 安装 Inno Setup 6
         run: choco install innosetup -y --no-progress

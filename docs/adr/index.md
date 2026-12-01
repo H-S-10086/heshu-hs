@@ -53,6 +53,7 @@ ADR 记录**不可变的**决策：当时看到什么事实、考虑过哪些方
 | [0002](0002-custom-crypto.md) | 自研加密原语（HMAC-SHA256 CTR + EtM）而非 AES-GCM | 已接受 | 2026-11-30 |
 | [0003](0003-tls-and-privilege-broker.md) | TLS 与权限 broker 的阶段性取舍 | 部分采纳 | 2026-11-30 |
 | [0004](0004-withdraw-old-releases.md) | 下架 2.x 旧品牌 Release 资产（治理例外） | 已接受 | 2026-12-02 |
+| [0005](0005-key-rotation-and-history-rewrite.md) | 签名密钥轮换与仓库历史重写 | 已接受 | 2026-12-02 |
 
 ## 待撰写
 

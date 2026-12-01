@@ -21,11 +21,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-        # 只扫当前提交：旧提交里还留有已废弃的本地开发签名口令字面值，
-        # 全历史扫描会在首次上线时直接变红。等轮换签名口令并清理历史后，
-        # 再把 fetch-depth 改回 0 做全历史扫描。
+        # 历史已完成重写并清除旧开发密钥/口令，恢复全历史扫描
         with:
-          fetch-depth: 1
+          fetch-depth: 0
 
       - name: 运行 gitleaks
         uses: gitleaks/gitleaks-action@v2
@@ -35,24 +33,29 @@ jobs:
           GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
           GITLEAKS_CONFIG: .github/gitleaks.toml
 
-      # 本仓库特有的额外规则：签名材料绝不允许入库。
-      # 例外：android/keystore/heshu-dev.jks 是项目公开的固定开发密钥（口令也公开），
-      # 用来保证任何 clone 构建出的 APK 签名一致、可覆盖安装；它不是发布密钥。
+      # 本仓库特有的额外规则：签名材料绝不允许入库，当前与历史都不允许。
       - name: 检查签名材料是否被提交
         shell: bash
         run: |
           set -e
-          bad=$(git ls-files | grep -Ei '\.(keystore|jks|p12|pfx|pem|key)$' \
-                | grep -v '^android/keystore/heshu-dev\.jks$' || true)
+          bad=$(git ls-files | grep -Ei '\.(keystore|jks|p12|pfx|pem|key|pass)$' || true)
           if [ -n "$bad" ]; then
             echo "::error::发现签名材料被纳入版本控制："
             echo "$bad"
             exit 1
           fi
-          bad=$(git ls-files | grep -Ei '(^|/)(\.dev_keystore_pass|\.env)$' || true)
+          bad=$(git ls-files | grep -Ei '(^|/)\.env$' || true)
           if [ -n "$bad" ]; then
             echo "::error::发现本地口令文件被纳入版本控制："
             echo "$bad"
             exit 1
           fi
-          echo "未发现签名材料或口令文件（公开开发密钥 heshu-dev.jks 除外）。"
+          hist=$(git log --all --full-history --name-only --pretty=format: -- \
+                   '*.jks' '*.keystore' '*.p12' '*.pfx' '*.pem' '*.key' '*.pass' \
+                 | sed '/^$/d' | sort -u)
+          if [ -n "$hist" ]; then
+            echo "::error::历史中仍存在签名材料路径："
+            echo "$hist"
+            exit 1
+          fi
+          echo "当前与历史均未发现签名材料或口令文件。"

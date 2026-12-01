@@ -92,11 +92,14 @@
 
 ## 6. 发布权限与密钥
 
-- **官方 Android 签名私钥**由 BDFL 独占持有：CI 通过仓库 Secrets
-  `HS_KEYSTORE_B64` / `HS_KS_PASS` 注入，另存离线加密备份；私钥与口令**不入库**。
-- **公开开发密钥** `android/keystore/heshu-dev.jks`（含口令）是仓库的一部分，
-  只用于 `io.heshu.hs.dev` 开发包与本地构建，不得用于官方分发；官方包与开发包
-  包名不同，不能互相覆盖。
+- **官方 Android 签名私钥**由 BDFL 独占持有：CI 只从 GitHub Actions `release`
+  环境 Secrets（`HS_KEYSTORE_B64` / `HS_KS_PASS`）注入，另存离线加密备份；
+  构建时临时解码到系统临时目录，签名后删除；私钥与口令**不入库、不入包、
+  不上传 artifact、不打印**。
+- **仓库不保留任何开发密钥**：本地首次构建运行
+  `python android/build_apk.py --new-key`，密钥生成到 `~/.heshu/dev.jks`。
+  开发包使用 `io.heshu.hs.dev`，不得用于官方分发；官方包与开发包包名不同，
+  不能互相覆盖。
 - 官方证书 SHA-256 指纹公布在 [SECURITY.md](SECURITY.md) 与 Release 附件
   `APK-CERT-SHA256.txt`；密钥轮换需 ADR 记录并同步更新这两处。
 - 丢失密钥的处置：Android 因包名/签名变更**无法覆盖升级**，必须发布新包名并

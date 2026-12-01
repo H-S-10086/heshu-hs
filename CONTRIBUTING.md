@@ -184,8 +184,9 @@ python -m unittest tests.test_version_consistency -v
 
 ## 8. 不要提交的内容
 
-- `android/*.keystore`、`*.jks`、`*.p12`、`*.pfx`、`*.pem`、`*.key`
-- `.dev_keystore_pass`、`.env`
+- `android/*.keystore`、`*.jks`、`*.p12`、`*.pfx`、`*.pem`、`*.key`、`*.pass`
+- `~/.heshu/dev.jks`、`~/.heshu/dev.pass`（本地生成，不要拷进仓库）
+- `.env`
 - `build/`、`dist/`、`installer_output/`、`android/build/`、`site/`
 - `sbom.cdx.json`、`SHA256SUMS`、`RELEASE_MANIFEST-*.json`（构建产物）
 - 安装包、APK、日志、个人路径、token 或访问码

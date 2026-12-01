@@ -233,9 +233,11 @@ python -m unittest discover -s tests -v
 - 若你之前用自签名构建安装过，签名不同也会导致 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`，
   同样需要卸载重装。
 - Android 强制要求 APK 签名，且覆盖安装必须使用**同一把密钥**。
-  官方 Release 由 CI 使用私有签名密钥（Secrets 注入，不入库）构建 `io.heshu.hs`；
-  本地/CI 烟测使用仓库内公开开发密钥，构建出的包名是 `io.heshu.hs.dev`，
-  与官方包不能互相覆盖。证书 SHA-256 指纹见 [SECURITY.md](SECURITY.md)。
+  官方 Release 由 CI 使用 `release` 环境 Secrets 中的私有密钥构建 `io.heshu.hs`
+  （密钥临时解码、签名后删除，不入库）；本地开发运行
+  `python android/build_apk.py --new-key`，密钥生成到 `~/.heshu`，
+  构建出的包名是 `io.heshu.hs.dev`，与官方包不能互相覆盖。
+  证书 SHA-256 指纹见 [SECURITY.md](SECURITY.md)。
 
 ### 协议：v2 不变，3.x 只做兼容扩展
 

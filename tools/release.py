@@ -130,8 +130,8 @@ def build_manifest(tests_ok, tests_note, items, zip_path):
         ],
         "manual_steps": [
             "用发布证书对 dist/*.exe 与 installer_output/*.exe 做 Authenticode 签名，并记录证书指纹（当前版本暂未签名）",
-            "确认 android/*.apk 为官方包（io.heshu.hs），由 CI Secrets HS_KEYSTORE_B64/HS_KS_PASS "
-            "注入的私有密钥签名；公开开发密钥只用于 io.heshu.hs.dev",
+            "确认 android/*.apk 为官方包（io.heshu.hs），由 release 环境 Secrets HS_KEYSTORE_B64/HS_KS_PASS "
+            "注入的私有密钥签名；本地开发密钥由 --new-key 生成到 ~/.heshu，仅用于 io.heshu.hs.dev",
             "把 SHA256SUMS / sbom.cdx.json / APK-CERT-SHA256.txt / RELEASE_MANIFEST 一并上传到 Release",
             "按 CHANGELOG 顶部条目撰写 Release Notes（Android 同一官方签名可直接覆盖升级）",
             "在 README 与 docs/index.md 确认版本行已随 version.py 更新",

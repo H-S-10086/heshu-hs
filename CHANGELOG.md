@@ -50,9 +50,12 @@
 - **跨连接钥匙流复用**：WS/蓝牙握手新增 `X-HS-Conn-Nonce`（16 字节随机），
   双方 HKDF 派生本连接专用帧密钥；缺少该头的 v2/蓝牙连接被拒绝（426/4003），
   不再复用同一把钥匙流。补 Python/Java 固定向量与交叉解包失败测试。
-- **官方 APK 签名**：改用私有发布密钥（GitHub Actions Secrets 注入，不入库），
-  指纹公布在 `SECURITY.md` 与 Release 附件 `APK-CERT-SHA256.txt`；
-  仓库内公开开发密钥只用于 `io.heshu.hs.dev` 开发包，杜绝"公开私钥冒充官方更新"。
+- **官方 APK 签名**：改用私有发布密钥（GitHub Actions `release` 环境 Secrets 注入，
+  不入库；构建时临时解码、签名后删除），指纹公布在 `SECURITY.md` 与 Release 附件。
+- **签名密钥轮换与历史重写（2026-12-02）**：旧官方密钥与旧公开开发密钥全部废弃。
+  用 `git filter-repo` 重写历史，删除 `android/keystore/heshu-dev.jks`、
+  `heshu-dev.pass` 及口令字面值；`gitleaks` 恢复全历史扫描。
+  旧 clone / fork 需重新 clone；Android 用户需卸载旧版后安装新包。
 - **凭据落盘**：配对 token / 会话密钥改用 Windows DPAPI 加密
   （`%LOCALAPPDATA%\HeShuHS\link_paired.json`，0600），并一次性迁移旧目录。
 - **默认值对齐**：剪贴板同步默认关闭（与 PRIVACY/用户手册一致）；
@@ -174,8 +177,8 @@
 - **Android**：包名变更导致系统视为新应用，**无法覆盖升级**。
   升级需卸载旧版 → 安装新版 → 重新扫码配对；本地历史不迁移，
   需要保留请先在旧版导出。
-- **签名固定**：Android 构建固定使用仓库内 `android/keystore/heshu-dev.jks`；
-  从本版起，同一包名的后续版本可直接覆盖安装，不再因换钥要求卸载。
+- **签名固定（已废弃）**：3.0.0 早期曾使用仓库内 `android/keystore/heshu-dev.jks`；
+  该密钥与口令已在 2026-12-02 轮换中永久移除，见「安全修复」与 ADR-0005。
 - **协议**：仍为 v2。3.x 新增 `device_hello` / `capability_update` /
   `notification_reply` / `clipboard_history` 为可选扩展，
   对端不支持时自动降级，不破坏既有握手。

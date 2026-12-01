@@ -102,12 +102,15 @@ python -m unittest discover -s tests -v
 
 - [ ] Windows 产物如需 Authenticode：使用发布证书签名并记录指纹；当前版本可未签名，
       但必须在 Release Notes 说明（`NotSigned`）
-- [ ] APK 由 **私有发布密钥** 签名：CI 已配置 Secrets `HS_KEYSTORE_B64` / `HS_KS_PASS`
+- [ ] APK 由 **私有发布密钥** 签名：CI 使用 `release` 环境 Secrets
+      `HS_KEYSTORE_B64` / `HS_KS_PASS` / `HS_KS_ALIAS`
+- [ ] 签名密钥只在构建时临时解码到系统临时目录，签名后已删除
 - [ ] `apksigner verify --print-certs` 的 SHA-256 与 `SECURITY.md` 官方指纹一致
 - [ ] `android/APK-CERT-SHA256.txt` 已作为 Release 附件上传
 - [ ] 未把开发包当官方包：官方 APK 包名为 `io.heshu.hs`；`io.heshu.hs.dev` 仅用于烟测
-- [ ] 私钥材料未入库：`git ls-files | grep -Ei '\.(keystore|jks|p12|pfx|pem)$'`
-      仅允许公开开发密钥 `android/keystore/heshu-dev.jks`
+- [ ] 私钥材料未入库（当前与历史均无）：
+      `git ls-files | grep -Ei '\.(keystore|jks|p12|pfx|pem|pass)$'` 无输出；
+      `git log --all --full-history --name-only -- '*.jks' '*.keystore' '*.pass'` 无输出
 - [ ] gitleaks 工作流通过
 - [ ] CodeQL 工作流通过（无 high/critical）
 - [ ] SBOM 与产物哈希已上传到 Release

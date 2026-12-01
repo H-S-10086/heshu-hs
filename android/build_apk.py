@@ -17,13 +17,14 @@ Android APK 手工构建脚本（不依赖 Gradle / Android Studio）
   4. d8              把 .class 转成 classes.dex
   5. 合并            classes.dex 塞进基础 APK
   6. zipalign        4 字节对齐
-  7. apksigner       签名（复用固定密钥；缺失时拒绝构建，需显式 --new-key）
+  7. apksigner       签名（本机 ~/.heshu 开发密钥；缺失时需显式 --new-key）
   8. apksigner verify 校验签名
 
 用法
 ----
     python build_apk.py            # 完整构建
     python build_apk.py --clean    # 清理后构建
+    python build_apk.py --new-key  # 首次生成开发密钥（~/.heshu，不入库）
 """
 
 import os
@@ -54,60 +55,64 @@ BUILD_DIR = os.path.join(PROJECT_DIR, "build")
 
 # 签名密钥策略
 # ------------
-# · 官方 Release：必须通过 CI Secrets 注入私有签名密钥
+# · 官方 Release：只从 GitHub Actions 环境 release 的 Secrets 注入
 #   （HS_KEYSTORE_B64 = keystore 的 base64；HS_KS_PASS = 口令；HS_KS_ALIAS 可选）。
-#   私钥不入库、不出现在构建日志，公钥指纹随 Release 附件公布。
-# · 开发/本地构建：使用仓库内置的公开开发密钥（android/keystore/heshu-dev.jks）。
-#   为避免被误当作官方包（也避免有人用公开私钥伪造更新），开发包强制加包名
-#   后缀 `.dev`，与官方包 `io.heshu.hs` 不能互相覆盖。
-# 缺失开发密钥时拒绝构建；只有显式 --new-key 才会生成（会导致旧版无法覆盖安装）。
-_TRACKED_KEY = os.path.join(PROJECT_DIR, "keystore", "heshu-dev.jks")
-_TRACKED_PASS = os.path.join(PROJECT_DIR, "keystore", "heshu-dev.pass")
+#   base64 只在构建时解码到系统临时目录，签名完成后立即删除；私钥绝不入库、
+#   不入包、不上传 artifact、不打印。
+# · 本地开发：密钥不入库，默认放在用户目录 ~/.heshu/dev.jks（口令 ~/.heshu/dev.pass）。
+#   首次使用显式运行 --new-key 生成；开发包强制 .dev 包名，不能覆盖官方包。
+_DEV_KEY_DIR = os.path.join(os.path.expanduser("~"), ".heshu")
+_DEV_KEY = (os.environ.get("HS_DEV_KEYSTORE")
+            or os.path.join(_DEV_KEY_DIR, "dev.jks"))
+_DEV_PASS_FILE = (os.environ.get("HS_DEV_PASS_FILE")
+                  or os.path.join(_DEV_KEY_DIR, "dev.pass"))
 _RELEASE_KEY_B64 = (os.environ.get("HS_KEYSTORE_B64") or "").strip()
 _RELEASE_KEY_PATH = (os.environ.get("HS_KEYSTORE") or "").strip()
 _RELEASE_PASS = os.environ.get("HS_KS_PASS") or ""
 _IS_RELEASE = bool((_RELEASE_KEY_B64 or _RELEASE_KEY_PATH) and _RELEASE_PASS)
 
+_TEMP_KEYSTORE = ""
 if _IS_RELEASE:
-    # base64 形式在 ensure_keystore() 里解码到 build/（避免明文落盘到仓库）
-    KEYSTORE = _RELEASE_KEY_PATH or os.path.join(BUILD_DIR, "release.jks")
+    KEYSTORE = _RELEASE_KEY_PATH
     KS_ALIAS = os.environ.get("HS_KS_ALIAS", "heshu")
 else:
-    KEYSTORE = _TRACKED_KEY
-    KS_ALIAS = os.environ.get("HS_KS_ALIAS", "cleanmaster")
+    KEYSTORE = _DEV_KEY
+    KS_ALIAS = os.environ.get("HS_DEV_KS_ALIAS", "heshu")
 KS_CN = "HeShu HS"
 KS_ORG = "HeShu"
-_PASS_FILE = _TRACKED_PASS if os.path.isfile(_TRACKED_PASS) else os.path.join(
-    PROJECT_DIR, ".dev_keystore_pass")
 _ALLOW_NEW_KEY = False
 
 
 def _keystore_password():
-    """发布构建只接受 HS_KS_PASS；开发构建读取仓库内的公开开发口令。"""
+    """发布构建只接受 HS_KS_PASS；开发构建读取用户目录口令或显式生成。"""
     if _IS_RELEASE:
+        if not _RELEASE_PASS:
+            raise SystemExit("官方构建缺少 HS_KS_PASS")
         return _RELEASE_PASS
-    env_pass = os.environ.get("HS_KS_PASS")
+    env_pass = os.environ.get("HS_DEV_KS_PASS") or os.environ.get("HS_KS_PASS")
     if env_pass:
         return env_pass
-    if os.path.isfile(_PASS_FILE):
-        with open(_PASS_FILE, "r", encoding="utf-8") as f:
+    if os.path.isfile(_DEV_PASS_FILE):
+        with open(_DEV_PASS_FILE, "r", encoding="utf-8") as f:
             value = f.read().strip()
         if value:
             return value
     if _ALLOW_NEW_KEY:
         import secrets
-        value = secrets.token_urlsafe(24)
-        with open(_PASS_FILE, "w", encoding="utf-8") as f:
-            f.write(value)
+        value = secrets.token_urlsafe(32)
+        os.makedirs(os.path.dirname(_DEV_PASS_FILE), exist_ok=True)
+        with open(_DEV_PASS_FILE, "w", encoding="utf-8", newline="\n") as f:
+            f.write(value + "\n")
         try:
-            os.chmod(_PASS_FILE, 0o600)
+            os.chmod(_DEV_PASS_FILE, 0o600)
         except Exception:
             pass
         return value
     raise SystemExit(
-        "缺少签名口令文件 %s。\n"
-        "为避免覆盖安装失败，构建脚本不会自动生成新口令。\n"
-        "如确实要新建密钥，请显式运行：python build_apk.py --new-key" % _PASS_FILE)
+        "缺少开发签名密钥 %s。\n"
+        "密钥不入库；首次使用请显式生成：\n"
+        "    python android/build_apk.py --new-key\n"
+        "生成位置：%s（口令：%s）" % (KEYSTORE, _DEV_KEY_DIR, _DEV_PASS_FILE))
 
 
 KS_PASS = ""
@@ -249,46 +254,70 @@ def prepare_version(build_dir):
     return version_xml, linked_manifest
 
 
+def _cleanup_temp_keystore():
+    """删除构建期临时解码出来的发布密钥。"""
+    global _TEMP_KEYSTORE
+    if _TEMP_KEYSTORE:
+        shutil.rmtree(os.path.dirname(_TEMP_KEYSTORE), ignore_errors=True)
+        _TEMP_KEYSTORE = ""
+
+
 def ensure_keystore():
     """准备签名密钥。
 
-    官方构建：从 HS_KEYSTORE_B64（CI Secret）解码，或使用 HS_KEYSTORE 指向的文件；
-    两者都缺失时直接失败，绝不生成新密钥。
-    开发构建：复用仓库内公开开发密钥；只有显式 --new-key 才生成（会破坏覆盖升级）。
+    官方构建：从 HS_KEYSTORE_B64（环境 Secret）临时解码到系统临时目录，
+    或使用 HS_KEYSTORE 指向的文件；缺失时直接失败，绝不生成新密钥。
+    开发构建：使用 ~/.heshu/dev.jks；只有显式 --new-key 才生成。
     """
+    global KEYSTORE, _TEMP_KEYSTORE
     if _IS_RELEASE:
-        if not os.path.isfile(KEYSTORE) and _RELEASE_KEY_B64:
-            import base64
-            try:
-                raw = base64.b64decode(_RELEASE_KEY_B64)
-            except Exception:
-                raise SystemExit("HS_KEYSTORE_B64 不是合法的 base64 数据")
-            os.makedirs(BUILD_DIR, exist_ok=True)
-            with open(KEYSTORE, "wb") as f:
-                f.write(raw)
-            try:
-                os.chmod(KEYSTORE, 0o600)
-            except Exception:
-                pass
-        if not os.path.isfile(KEYSTORE):
+        if _RELEASE_KEY_PATH:
+            KEYSTORE = _RELEASE_KEY_PATH
+            if not os.path.isfile(KEYSTORE):
+                raise SystemExit("HS_KEYSTORE 指向的文件不存在")
+            return
+        if not _RELEASE_KEY_B64:
             raise SystemExit(
-                "官方构建缺少签名密钥：请配置 HS_KEYSTORE_B64（推荐）"
-                "或 HS_KEYSTORE，同时提供 HS_KS_PASS")
+                "官方构建缺少签名密钥：请在 release 环境配置 "
+                "HS_KEYSTORE_B64 与 HS_KS_PASS")
+        import base64
+        import tempfile
+        try:
+            raw = base64.b64decode(_RELEASE_KEY_B64, validate=True)
+        except Exception:
+            raise SystemExit("HS_KEYSTORE_B64 不是合法的 base64 数据")
+        tmpdir = tempfile.mkdtemp(prefix="hs-release-ks-")
+        KEYSTORE = os.path.join(tmpdir, "release.jks")
+        with open(KEYSTORE, "wb") as f:
+            f.write(raw)
+        try:
+            os.chmod(KEYSTORE, 0o600)
+        except Exception:
+            pass
+        _TEMP_KEYSTORE = KEYSTORE
         return
     if os.path.exists(KEYSTORE):
         return
     if not _ALLOW_NEW_KEY:
         raise SystemExit(
             "缺少开发签名密钥 %s。\n"
-            "官方 Release 请用 HS_KEYSTORE_B64/HS_KS_PASS 注入私有密钥；\n"
-            "本地开发请恢复仓库内的公开开发密钥。" % KEYSTORE)
-    log("[0/8] 生成新的签名密钥（注意：旧版将无法覆盖安装）...")
+            "首次使用请运行：python android/build_apk.py --new-key" % KEYSTORE)
+    log("[0/8] 生成新的开发签名密钥（仅本机，不入库）...")
+    os.makedirs(os.path.dirname(KEYSTORE), exist_ok=True)
+    # 口令通过环境变量传给 keytool，不进入命令行
+    os.environ["HS_KS_PASS"] = KS_PASS
     run([KEYTOOL, "-genkeypair", "-v",
          "-keystore", KEYSTORE,
+         "-storetype", "PKCS12",
          "-alias", KS_ALIAS,
-         "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
-         "-storepass", KS_PASS, "-keypass", KS_PASS,
+         "-keyalg", "RSA", "-keysize", "3072", "-validity", "10000",
+         "-storepass:env", "HS_KS_PASS",
+         "-keypass:env", "HS_KS_PASS",
          "-dname", "CN=%s, OU=Dev, O=%s, L=CN, ST=CN, C=CN" % (KS_CN, KS_ORG)])
+    try:
+        os.chmod(KEYSTORE, 0o600)
+    except Exception:
+        pass
 
 
 def build():
@@ -442,6 +471,8 @@ def build():
     except Exception:
         pass
     os.replace(signed, OUT_APK)
+    # 签名完成即删除临时密钥；失败路径由 main() 的 finally 兜底
+    _cleanup_temp_keystore()
 
     size_mb = os.path.getsize(OUT_APK) / (1024.0 * 1024.0)
     log("")
@@ -460,7 +491,7 @@ def main():
     ap = argparse.ArgumentParser(description="手工构建 Android APK")
     ap.add_argument("--clean", action="store_true", help="构建前清理")
     ap.add_argument("--new-key", action="store_true",
-                    help="显式生成新签名密钥（旧版将无法覆盖安装）")
+                    help="在 ~/.heshu 生成新的开发签名密钥（不入库）")
     args = ap.parse_args()
     _ALLOW_NEW_KEY = bool(args.new_key)
     KS_PASS = _keystore_password()
@@ -473,8 +504,11 @@ def main():
     check_tools()
     if args.clean:
         clean()
-    ensure_keystore()
-    build()
+    try:
+        ensure_keystore()
+        build()
+    finally:
+        _cleanup_temp_keystore()
 
 
 if __name__ == "__main__":

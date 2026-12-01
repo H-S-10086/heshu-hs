@@ -100,13 +100,13 @@ PC 与 Android 必须成对升级：只有 PC 3.0.0 + Android 3.0.0 组合才被
 
 | 渠道 | 包名 | 签名密钥 | 证书 SHA-256 |
 | --- | --- | --- | --- |
-| 官方 Release | `io.heshu.hs` | 私有发布密钥（GitHub Actions Secrets + 离线备份，**不入库**） | `B4:1A:F0:BF:FB:84:77:75:90:F1:E5:E0:98:A7:36:91:CE:D2:65:85:9A:2F:A6:94:E5:D9:F2:AE:95:A4:BA:A0` |
-| 源码自构建 / CI 烟测 | `io.heshu.hs.dev` | 仓库内公开开发密钥 `android/keystore/heshu-dev.jks` | `C9:B5:77:D4:8C:00:7B:35:EA:99:44:29:CA:23:50:A3:7E:6A:64:77:FA:D0:A5:36:97:2B:43:A0:9C:A6:81:E8` |
+| 官方 Release | `io.heshu.hs` | 私有发布密钥（GitHub Actions `release` 环境 Secrets + 离线备份，**不入库**） | `36:73:10:57:20:0C:33:7D:7E:D0:91:07:E6:FD:CE:9C:43:04:A2:8F:E3:3E:AF:EC:74:12:4F:62:61:0C:75:A5` |
+| 源码自构建 / CI 烟测 | `io.heshu.hs.dev` | 本地 `--new-key` 生成到 `~/.heshu/dev.jks`（**不入库**） | 每次生成不同，不公布固定指纹 |
 
-- 开发包使用 `.dev` 包名，**不能**覆盖安装官方包，官方包也不能覆盖开发包；
-  两者的签名私钥不同，请勿混淆。
-- 3.0.0 早期 Release 曾使用公开开发密钥签署 `io.heshu.hs`；自 3.0.0 正式发布起
-  改为私有发布密钥。若你安装过早期开发包，需先卸载再安装官方包。
+- 开发包使用 `.dev` 包名，**不能**覆盖安装官方包，官方包也不能覆盖开发包。
+- **2026-12-02 签名密钥轮换**：旧官方密钥与旧公开开发密钥均已永久废弃；
+  仓库历史已重写，旧 clone / fork 需重新 clone。安装过旧版 `io.heshu.hs`
+  的用户必须先卸载，再安装本次 Release 的 APK（签名不同，无法覆盖安装）。
 - 核对方式：
 
   ```powershell
@@ -132,10 +132,12 @@ Get-FileHash .\heshu-hs-3.0.0-windows-setup.exe -Algorithm SHA256
   用于应用内扫码（Apache-2.0），不使用 AndroidX / OkHttp。
   构建期依赖（PyInstaller、Inno Setup、JDK、Android SDK）版本在
   `RELEASE_CHECKLIST.md` 固定。
-- 发布密钥：**官方私钥不入库、不入包**，只存于 GitHub Actions Secrets（`HS_KEYSTORE_B64`/
-  `HS_KS_PASS`）与维护者离线加密备份；仓库内的 `android/keystore/heshu-dev.jks`
-  是公开开发密钥，仅用于 `.dev` 包与本地构建，不能用于官方分发。
-  `.gitignore` 排除 `*.keystore`、`*.jks`、`*.p12`、`*.pfx`。
+- 发布密钥：**官方私钥不入库、不入包**，只存于 GitHub Actions `release` 环境
+  Secrets（`HS_KEYSTORE_B64` / `HS_KS_PASS`）与维护者离线加密备份。
+  构建时 base64 临时解码到系统临时目录，签名后立即删除；不上传 artifact、不打印。
+  开发密钥由 `python android/build_apk.py --new-key` 生成到 `~/.heshu`，
+  **仓库内不保留任何密钥或口令**。`.gitignore` 排除 `*.keystore`、`*.jks`、
+  `*.p12`、`*.pfx`、`*.pass`。
 - 可复现构建：源码 zip 由 `tools/build_package.py` 按相对路径排序生成，同输入同输出；
   APK 因签名时间戳不完全可复现。
 

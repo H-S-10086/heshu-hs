@@ -28,13 +28,15 @@ android/APK-CERT-SHA256.txt
 *.idsig
 
 # ===== 签名密钥 =====
-# 仅保留项目内置的固定开发密钥（保证覆盖安装）；其它密钥不入库
+# 任何密钥/口令都不入库；开发密钥由 --new-key 生成到 ~/.heshu
 *.keystore
 *.jks
+*.p12
+*.pfx
+*.pass
 android/*.keystore
 android/*.jks
-!android/keystore/heshu-dev.jks
-!android/keystore/heshu-dev.pass
+.heshu/
 
 # ===== 系统与编辑器 =====
 .DS_Store
@@ -59,6 +61,3 @@ tools_output/
 heshu-hs-src-*.zip
 SHA256SUMS
 
-# ===== 本地开发签名口令（绝不入库/入包） =====
-.dev_keystore_pass
-android/.dev_keystore_pass
