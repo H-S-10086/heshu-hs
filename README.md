@@ -374,9 +374,6 @@ python -m unittest discover -s tests -v
 - **安全**：[SECURITY.md](SECURITY.md)（漏洞报告与响应时限）。
 - **企业功能边界**：`ee/` 目录（若存在）采用商业许可，本版未创建该目录；
   核心功能全部在 Apache-2.0 范围内，不存在"开源阉割版"。
-- **发布默认开源（第二修正案）**：除非在发布说明、Issue、PR 或提交信息中明确声明其它意图，
-  推送到 GitHub 即视为按 Apache-2.0 开源发布；详见
-  [GOVERNANCE.md](GOVERNANCE.md#9-修正案)。
 
 **第三方规则许可提示**：「缓存清理」页的可选 **Winapp2.ini 导入**支持外部规则，
 这些规则可能采用 CC BY-NC-SA / CC BY-SA 等许可。本项目**不随包分发**任何 winapp2 规则文件；
