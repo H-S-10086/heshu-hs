@@ -181,7 +181,9 @@ class LinkPage(PageBase):
         row1.pack(fill=tk.X, pady=(0, 8))
         tk.Label(row1, text="📋 剪贴板同步", bg=T.CARD_BG, fg=T.TEXT,
                  font=("Microsoft YaHei", 10, "bold")).pack(side=tk.LEFT)
-        self.clip_var = tk.BooleanVar(value=False)
+        _link = getattr(self.app, "link", None)
+        _clip_on = bool(getattr(_link, "clipboard_sync_enabled", False))
+        self.clip_var = tk.BooleanVar(value=_clip_on)
         tk.Checkbutton(row1, text="启用", variable=self.clip_var,
                        command=self.on_clip_toggle, bg=T.CARD_BG, fg=T.TEXT,
                        activebackground=T.CARD_BG,

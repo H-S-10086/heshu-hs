@@ -3,7 +3,7 @@
 本项目更新日志遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [3.0.0] - 2026-11-30
+## [3.0.0] - 2026-12-02
 
 > **首个开源产品版**。PC 3.0.0 与 Android 3.0.0（versionCode 17）成对发布，
 > 共同实现链路协议 v2 + 3.x 兼容扩展。

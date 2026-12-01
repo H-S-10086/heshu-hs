@@ -32,7 +32,21 @@ def _crypt32():
     if not hasattr(ctypes, "windll"):
         return None
     try:
-        return ctypes.windll.crypt32
+        api = ctypes.windll.crypt32
+        # 显式声明签名：默认 ctypes 会把指针/宽字符串按 32 位 int/ANSI 处理
+        api.CryptProtectData.argtypes = [
+            ctypes.POINTER(DATA_BLOB), wintypes.LPCWSTR,
+            ctypes.POINTER(DATA_BLOB), ctypes.c_void_p, ctypes.c_void_p,
+            wintypes.DWORD, ctypes.POINTER(DATA_BLOB)]
+        api.CryptProtectData.restype = wintypes.BOOL
+        api.CryptUnprotectData.argtypes = [
+            ctypes.POINTER(DATA_BLOB), ctypes.POINTER(wintypes.LPWSTR),
+            ctypes.POINTER(DATA_BLOB), ctypes.c_void_p, ctypes.c_void_p,
+            wintypes.DWORD, ctypes.POINTER(DATA_BLOB)]
+        api.CryptUnprotectData.restype = wintypes.BOOL
+        ctypes.windll.kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        ctypes.windll.kernel32.LocalFree.restype = ctypes.c_void_p
+        return api
     except Exception:
         return None
 
