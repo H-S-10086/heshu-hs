@@ -149,10 +149,25 @@ def setup_env():
     os.environ["ANDROID_SDK_ROOT"] = SDK_ROOT
 
 
+def _mask_cmd(cmd):
+    """日志中隐藏签名口令，避免 CI 日志泄密"""
+    hidden = False
+    out = []
+    for part in cmd:
+        if hidden:
+            out.append("******")
+            hidden = False
+            continue
+        out.append(part)
+        if part in ("-storepass", "-keypass", "--ks-pass", "--key-pass"):
+            hidden = True
+    return out
+
+
 def run(cmd, cwd=None, allow_fail=False):
     """执行命令，失败时打印完整输出"""
     log("  > " + " ".join(os.path.basename(c) if i == 0 else c
-                         for i, c in enumerate(cmd)))
+                         for i, c in enumerate(_mask_cmd(cmd))))
     proc = subprocess.run(cmd, cwd=cwd, capture_output=True)
 
     def _dec(raw):
@@ -378,10 +393,12 @@ def build():
     # 表示不了中文路径，直接输出到「合枢HS.apk」会报 "Bad pathname"。
     # 因此先写 ASCII 临时文件，最后再用 Python（Unicode API）改名。
     signed = os.path.join(BUILD_DIR, "signed.apk")
+    # 口令通过环境变量传给 apksigner（env:），不进入命令行/构建日志
+    os.environ["HS_KS_PASS"] = KS_PASS
     run([APKSIGNER, "sign",
          "--ks", KEYSTORE,
-         "--ks-pass", "pass:" + KS_PASS,
-         "--key-pass", "pass:" + KS_PASS,
+         "--ks-pass", "env:HS_KS_PASS",
+         "--key-pass", "env:HS_KS_PASS",
          "--ks-key-alias", KS_ALIAS,
          "--min-sdk-version", MIN_SDK,
          # 同时打 v1(JAR) 与 v2/v3：部分 ROM 的安装器只认 v1，
