@@ -21,7 +21,8 @@ PC 与 Android 必须成对升级：只有 PC 3.0.0 + Android 3.0.0 组合才被
 1. GitHub 私密漏洞报告：仓库 **Security → Report a vulnerability**，或直接访问
    <https://github.com/H-S-10086/heshu-hs/security/advisories/new>。
 2. GitHub 私信联系维护者 [@H-S-10086](https://github.com/H-S-10086)。
-   个人维护项目，无法承诺固定响应时限，但会尽力在 72 小时内首次回复。
+   个人维护项目，无法承诺固定响应时限；P0 问题会尽力在 48 小时内首次回复，
+   其余等级见下方"响应目标"。
 
 > 行为准则相关的骚扰/不当行为**不属于**安全漏洞，请按
 > [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) 处理；代码/协议漏洞请走私密渠道。
