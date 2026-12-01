@@ -17,7 +17,7 @@ Android APK 手工构建脚本（不依赖 Gradle / Android Studio）
   4. d8              把 .class 转成 classes.dex
   5. 合并            classes.dex 塞进基础 APK
   6. zipalign        4 字节对齐
-  7. apksigner       签名（首次自动生成 keystore）
+  7. apksigner       签名（复用固定密钥；缺失时拒绝构建，需显式 --new-key）
   8. apksigner verify 校验签名
 
 用法
@@ -33,6 +33,7 @@ import shutil
 import zipfile
 import subprocess
 import argparse
+import re
 
 # ==================== 路径配置 ====================
 
@@ -49,17 +50,64 @@ PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 MANIFEST = os.path.join(PROJECT_DIR, "AndroidManifest.xml")
 RES_DIR = os.path.join(PROJECT_DIR, "res")
 SRC_DIR = os.path.join(PROJECT_DIR, "src")
+LIBS_DIR = os.path.join(PROJECT_DIR, "libs")
 BUILD_DIR = os.path.join(PROJECT_DIR, "build")
-OUT_APK = os.path.join(PROJECT_DIR, "CleanMasterLink.apk")
+OUT_APK = os.path.join(PROJECT_DIR, "合枢HS.apk")
 
-# 签名密钥不入库；首次构建会自动生成。公开发布前请换成自己的口令/别名。
-KEYSTORE = os.path.join(PROJECT_DIR, "cleanmaster.keystore")
-KS_PASS = os.environ.get("HS_KS_PASS", "cleanmaster")
+# 签名密钥策略：Android 强制要求 APK 签名，且覆盖安装必须使用同一把密钥。
+# 为了让开源构建/更新可复现，项目内置一把固定的公开开发密钥（android/keystore/），
+# 任何 clone 构建出的 APK 签名都一致；它不是商店发布密钥，不能用于上架。
+# 缺失时拒绝构建，只有显式 --new-key 才会生成（会导致旧版无法覆盖安装）。
+_TRACKED_KEY = os.path.join(PROJECT_DIR, "keystore", "heshu-dev.jks")
+_TRACKED_PASS = os.path.join(PROJECT_DIR, "keystore", "heshu-dev.pass")
+KEYSTORE = os.environ.get("HS_KEYSTORE") or (
+    _TRACKED_KEY if os.path.isfile(_TRACKED_KEY)
+    else os.path.join(PROJECT_DIR, "cleanmaster.keystore"))
 KS_ALIAS = os.environ.get("HS_KS_ALIAS", "cleanmaster")
-KS_CN = "CleanMaster Link"
+KS_CN = "HeShu HS"
+KS_ORG = "HeShu"
+_PASS_FILE = _TRACKED_PASS if os.path.isfile(_TRACKED_PASS) else os.path.join(
+    PROJECT_DIR, ".dev_keystore_pass")
+_ALLOW_NEW_KEY = False
+
+
+def _keystore_password():
+    """口令只来自环境变量或本机 gitignored 文件；缺失时拒绝构建。"""
+    env_pass = os.environ.get("HS_KS_PASS")
+    if env_pass:
+        return env_pass
+    if os.environ.get("HS_KEYSTORE") and not env_pass:
+        raise SystemExit("发布构建必须通过 HS_KS_PASS 提供签名口令")
+    if os.path.isfile(_PASS_FILE):
+        with open(_PASS_FILE, "r", encoding="utf-8") as f:
+            value = f.read().strip()
+        if value:
+            return value
+    if _ALLOW_NEW_KEY:
+        import secrets
+        value = secrets.token_urlsafe(24)
+        with open(_PASS_FILE, "w", encoding="utf-8") as f:
+            f.write(value)
+        try:
+            os.chmod(_PASS_FILE, 0o600)
+        except Exception:
+            pass
+        return value
+    raise SystemExit(
+        "缺少签名口令文件 %s。\n"
+        "为避免覆盖安装失败，构建脚本不会自动生成新口令。\n"
+        "如确实要新建密钥，请显式运行：python build_apk.py --new-key" % _PASS_FILE)
+
+
+KS_PASS = ""
 
 MIN_SDK = "24"
 TARGET_SDK = "34"
+# 版本单一常量：manifest versionName / versionCode 与 R.string.app_version 均由这里生成
+APP_VERSION = "3.0.0"
+VERSION_CODE = "17"
+APP_PACKAGE = "io.heshu.hs"
+APP_LABEL = "合枢 HS"
 
 AAPT2 = os.path.join(BUILD_TOOLS, "aapt2.exe")
 D8 = os.path.join(BUILD_TOOLS, "d8.bat")
@@ -142,17 +190,46 @@ def clean():
     log("已清理 build 目录与旧 APK")
 
 
+def prepare_version(build_dir):
+    """从 APP_VERSION 单一常量生成 manifest 与 version.xml 资源"""
+    gen_res = os.path.join(build_dir, "gen_res", "values")
+    os.makedirs(gen_res, exist_ok=True)
+    version_xml = os.path.join(gen_res, "version.xml")
+    with open(version_xml, "w", encoding="utf-8") as f:
+        f.write('<?xml version="1.0" encoding="utf-8"?>\n'
+                '<resources>\n'
+                '    <string name="app_version">%s</string>\n'
+                '</resources>\n' % APP_VERSION)
+    with open(MANIFEST, "r", encoding="utf-8") as f:
+        manifest = f.read()
+    manifest = re.sub(r'package="[^"]*"',
+                      'package="%s"' % APP_PACKAGE, manifest, count=1)
+    manifest = re.sub(r'android:versionCode="[^"]*"',
+                      'android:versionCode="%s"' % VERSION_CODE, manifest)
+    manifest = re.sub(r'android:versionName="[^"]*"',
+                      'android:versionName="%s"' % APP_VERSION, manifest)
+    linked_manifest = os.path.join(build_dir, "AndroidManifest.xml")
+    with open(linked_manifest, "w", encoding="utf-8") as f:
+        f.write(manifest)
+    return version_xml, linked_manifest
+
+
 def ensure_keystore():
-    """首次构建时生成签名密钥"""
+    """复用既有签名密钥；只有显式 --new-key 才生成（会破坏覆盖升级）。"""
     if os.path.exists(KEYSTORE):
         return
-    log("[0/8] 生成签名密钥 ...")
+    if not _ALLOW_NEW_KEY:
+        raise SystemExit(
+            "缺少签名密钥 %s。\n"
+            "Android 覆盖安装要求签名一致；自动换钥会让旧版无法升级。\n"
+            "请找回旧密钥，或确认要放弃旧版后运行：python build_apk.py --new-key" % KEYSTORE)
+    log("[0/8] 生成新的签名密钥（注意：旧版将无法覆盖安装）...")
     run([KEYTOOL, "-genkeypair", "-v",
          "-keystore", KEYSTORE,
          "-alias", KS_ALIAS,
          "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
          "-storepass", KS_PASS, "-keypass", KS_PASS,
-         "-dname", "CN=%s, OU=Dev, O=CleanMaster, L=CN, ST=CN, C=CN" % KS_CN])
+         "-dname", "CN=%s, OU=Dev, O=%s, L=CN, ST=CN, C=CN" % (KS_CN, KS_ORG)])
 
 
 def build():
@@ -162,6 +239,8 @@ def build():
 
     os.makedirs(BUILD_DIR, exist_ok=True)
     res_zip = os.path.join(BUILD_DIR, "resources.zip")
+    gen_res_zip = os.path.join(BUILD_DIR, "gen_resources.zip")
+    version_xml, linked_manifest = prepare_version(BUILD_DIR)
     base_apk = os.path.join(BUILD_DIR, "base.apk")
     gen_dir = os.path.join(BUILD_DIR, "gen")
     classes_dir = os.path.join(BUILD_DIR, "classes")
@@ -174,14 +253,17 @@ def build():
     # ---- 1. 编译资源 ----
     log("[1/8] aapt2 compile ...")
     run([AAPT2, "compile", "--dir", RES_DIR, "-o", res_zip])
+    run([AAPT2, "compile", "--dir", os.path.dirname(os.path.dirname(version_xml)),
+         "-o", gen_res_zip])
 
     # ---- 2. 链接资源 + 生成 R.java ----
     log("[2/8] aapt2 link ...")
     run([AAPT2, "link",
          "-o", base_apk,
          "-I", ANDROID_JAR,
-         "--manifest", MANIFEST,
+         "--manifest", linked_manifest,
          "-R", res_zip,
+         "-R", gen_res_zip,
          "--java", gen_dir,
          "--min-sdk-version", MIN_SDK,
          "--target-sdk-version", TARGET_SDK,
@@ -195,6 +277,11 @@ def build():
         log("没有找到 Java 源码")
         raise SystemExit(1)
     log("    源文件 %d 个" % len(sources))
+    jars = sorted(glob.glob(os.path.join(LIBS_DIR, "*.jar")))
+    if not jars:
+        log("缺少 android/libs/*.jar（应用内扫码需要 ZXing core）")
+        raise SystemExit(1)
+    classpath = os.pathsep.join([ANDROID_JAR] + jars)
     arg_file = os.path.join(BUILD_DIR, "sources.txt")
     with open(arg_file, "w", encoding="utf-8") as f:
         for s in sources:
@@ -204,7 +291,7 @@ def build():
     # 这也是 AGP 传统构建方式的等价做法。
     run([JAVAC, "-encoding", "UTF-8", "-source", "8", "-target", "8",
          "-bootclasspath", ANDROID_JAR,
-         "-classpath", ANDROID_JAR,
+         "-classpath", classpath,
          "-nowarn",
          "-d", classes_dir,
          "@" + arg_file])
@@ -216,8 +303,15 @@ def build():
         log("没有编译出 class 文件")
         raise SystemExit(1)
     log("    class 文件 %d 个" % len(class_files))
+    # 直接用命令行传所有 .class 会超过 Windows 的 32K 命令行上限。
+    # 先打成一个 jar，再让 d8 处理单个输入，避免随功能增加再次爆掉。
+    classes_jar = os.path.join(BUILD_DIR, "classes.jar")
+    with zipfile.ZipFile(classes_jar, "w", zipfile.ZIP_DEFLATED) as z:
+        for c in class_files:
+            arc = os.path.relpath(c, classes_dir).replace("\\", "/")
+            z.write(c, arc)
     d8_cmd = [D8, "--lib", ANDROID_JAR, "--min-api", MIN_SDK,
-              "--output", dex_dir] + class_files
+              "--output", dex_dir, classes_jar] + jars
     run(d8_cmd)
 
     dex_file = os.path.join(dex_dir, "classes.dex")
@@ -271,12 +365,18 @@ def build():
 
 
 def main():
+    global _ALLOW_NEW_KEY, KS_PASS
     ap = argparse.ArgumentParser(description="手工构建 Android APK")
     ap.add_argument("--clean", action="store_true", help="构建前清理")
+    ap.add_argument("--new-key", action="store_true",
+                    help="显式生成新签名密钥（旧版将无法覆盖安装）")
     args = ap.parse_args()
+    _ALLOW_NEW_KEY = bool(args.new_key)
+    KS_PASS = _keystore_password()
 
     log("=" * 56)
-    log("CleanMaster Link APK 构建")
+    log("%s APK 构建（%s）" % (APP_LABEL, APP_PACKAGE))
+    log("版本 %s / versionCode %s" % (APP_VERSION, VERSION_CODE))
     log("=" * 56)
     setup_env()
     check_tools()

@@ -43,7 +43,9 @@ _ROOT_MAP = {
 }
 
 # 自动清理计划任务的固定名称
-AUTO_TASK_NAME = "C盘清理大师-自动清理"
+AUTO_TASK_NAME = "合枢HS-自动清理"
+# 旧品牌任务名：创建/删除新任务时顺手清理，避免升级后出现两个自动清理任务
+LEGACY_AUTO_TASK_NAME = "C盘清理大师-自动清理"
 
 # 备份根目录（相对于用户主目录）
 BACKUP_SUBDIR = os.path.join("CleanMasterBackup", "startup")
@@ -1575,6 +1577,15 @@ class StartupEngine:
 
     # ============================ 定时自动清理 ============================
 
+    def _delete_legacy_auto_task(self):
+        """删除旧品牌计划任务；不存在或失败都静默忽略。"""
+        try:
+            self._run_command(
+                ["schtasks", "/delete", "/tn", LEGACY_AUTO_TASK_NAME, "/f"],
+                timeout=20)
+        except Exception:
+            pass
+
     def create_auto_clean_task(self, script_path, when="weekly", time_str="12:00"):
         """
         创建定时自动清理计划任务。
@@ -1593,6 +1604,7 @@ class StartupEngine:
         # /tr 值需要同时给 exe 与脚本加引号，subprocess 会自动完成外层转义
         tr_value = '"%s" "%s"' % (exe, script_path)
 
+        self._delete_legacy_auto_task()
         args = ["schtasks", "/create", "/tn", AUTO_TASK_NAME, "/tr", tr_value]
         if when == "daily":
             args += ["/sc", "daily"]
@@ -1611,6 +1623,7 @@ class StartupEngine:
 
     def delete_auto_clean_task(self):
         """删除定时自动清理计划任务"""
+        self._delete_legacy_auto_task()
         ok, out, err = self._run_command(
             ["schtasks", "/delete", "/tn", AUTO_TASK_NAME, "/f"], timeout=25)
         if ok:

@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # 手动触发构建烟测（PyInstaller / Inno Setup / Android APK）
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: 测试 (Python ${{ matrix.python-version }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: 全量语法编译
+        run: python -m compileall -q .
+
+      - name: 版本守卫（单一源 version.py）
+        run: python -m unittest tests.test_version_consistency -v
+
+      - name: 全量单元测试（含版本守卫）
+        run: python -m unittest discover -s tests -v
+
+      - name: 文档站结构检查（不依赖 mkdocs）
+        run: |
+          python -c "import pathlib,sys; t=pathlib.Path('mkdocs.yml').read_text(encoding='utf-8'); sys.exit(0 if 'docs_dir: docs' in t else 1)"
+
+  build-smoke:
+    name: 构建烟测（手动触发）
+    runs-on: windows-latest
+    if: github.event_name == 'workflow_dispatch'
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 安装 PyInstaller
+        run: python -m pip install --upgrade pyinstaller
+
+      - name: PyInstaller 打包
+        run: python -m PyInstaller "合枢HS.spec" --noconfirm
+
+      - name: Android 构建烟测（未注入签名密钥时使用临时开发密钥）
+        shell: bash
+        env:
+          HS_KEYSTORE: ${{ secrets.HS_KEYSTORE }}
+          HS_KS_PASS: ${{ secrets.HS_KS_PASS || 'cleanmaster' }}
+          HS_KS_ALIAS: ${{ secrets.HS_KS_ALIAS || 'cleanmaster' }}
+        run: |
+          if [ -z "$HS_KEYSTORE" ]; then
+            echo "::notice title=Android 签名::未注入发布签名密钥（HS_KEYSTORE），build_apk.py 会生成一次性开发密钥用于签名；本次产物仅作烟测，不可作为发布包。"
+          fi
+          if [ -z "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}" ] || [ ! -f "$ANDROID_SDK_ROOT/build-tools/34.0.0/apksigner.bat" ]; then
+            echo "::notice title=Android SDK::runner 缺少 Android SDK Platform 34 / Build-Tools 34.0.0，跳过 APK 构建烟测。"
+            exit 0
+          fi
+          python android/build_apk.py --clean
+
+      - name: 安装 Inno Setup 6
+        run: choco install innosetup -y --no-progress
+
+      - name: Inno Setup 编译安装包
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) { throw "未找到 Inno Setup 6 的 ISCC.exe" }
+          & $iscc installer.iss
+
+      - name: 生成 SBOM（CycloneDX）
+        run: python tools/gen_sbom.py --out sbom.cdx.json
+
+      - name: 计算产物 SHA256 并写入 Job Summary
+        shell: pwsh
+        run: |
+          $files = @()
+          $files += Get-ChildItem -Path dist,installer_output -Filter *.exe -Recurse -ErrorAction SilentlyContinue
+          $files += Get-ChildItem -Path android -Filter *.apk -ErrorAction SilentlyContinue
+          $lines = @("| 文件 | 字节 | SHA-256 |", "| --- | --- | --- |")
+          foreach ($f in $files) {
+            $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+            $lines += "| $($f.Name) | $($f.Length) | ``$h`` |"
+          }
+          if ($files.Count -eq 0) { $lines += "| （无产物） | - | - |" }
+          $lines | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+
+      - name: Authenticode 状态（已签名则显示签名者）
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          Get-ChildItem -Path dist,installer_output -Filter *.exe -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+            $sig = Get-AuthenticodeSignature $_.FullName
+            Write-Host "$($_.Name): $($sig.Status) $($sig.SignerCertificate.Subject)"
+          }
+
+      - name: 上传烟测产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-smoke-artifacts
+          path: |
+            dist\合枢HS\**
+            installer_output\*.exe
+            android\*.apk
+            sbom.cdx.json
+          if-no-files-found: ignore

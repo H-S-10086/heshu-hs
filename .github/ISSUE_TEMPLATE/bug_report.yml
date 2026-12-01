@@ -45,8 +45,8 @@ body:
     id: version
     attributes:
       label: 版本
-      description: 电脑端底部版本号 / App 设置页版本号
-      placeholder: 例如 2.0.0 / 1.8.1
+      description: 电脑端左下角版本号 / App 设置页版本号（PC 与 Android 需成对升级）
+      placeholder: 例如 3.0.0 / 3.0.0
     validations:
       required: true
 

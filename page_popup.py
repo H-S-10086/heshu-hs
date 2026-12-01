@@ -23,6 +23,7 @@ import tkinter as tk
 from tkinter import ttk, simpledialog
 
 from popup_blocker import PopupBlocker
+from page_base import PageBase
 
 
 _FONT = ("Microsoft YaHei", 9)
@@ -203,43 +204,14 @@ class PopupPage:
             headings=("时间", "窗口标题", "窗口类名", "进程", "命中规则", "动作"),
             height=14)
 
-    # ==================== 通用小工具 ====================
+    # ==================== 通用小工具（D6：复用 PageBase） ====================
 
-    def _error(self, title, msg):
-        try:
-            self.app.show_error(title, msg)
-        except Exception:
-            pass
-
-    def _warn(self, title, msg):
-        try:
-            self.app.show_warning(title, msg)
-        except Exception:
-            pass
-
-    def _info(self, title, msg):
-        try:
-            self.app.show_info(title, msg)
-        except Exception:
-            pass
-
-    def _confirm(self, title, msg):
-        try:
-            return bool(self.app.ask_yes_no(title, msg))
-        except Exception:
-            return False
-
-    def _set_status(self, text):
-        try:
-            self.app.set_status(text)
-        except Exception:
-            pass
-
-    @staticmethod
-    def _as_pair(result):
-        if isinstance(result, tuple) and len(result) == 2:
-            return result[0], result[1]
-        return None, None
+    _error = PageBase._error
+    _warn = PageBase._warn
+    _info = PageBase._info
+    _confirm = PageBase._confirm
+    _set_status = PageBase._set_status
+    _as_pair = staticmethod(PageBase._as_pair)
 
     # ==================== 引擎回调（后台线程 → after 回主线程） ====================
 

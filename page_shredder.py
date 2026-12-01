@@ -13,8 +13,8 @@
   - 本模块被 import 时不产生任何副作用（仅定义类与函数）。
   - 所有耗时操作统一通过 app.run_async 放到后台线程执行。
   - 所有引擎调用均以 try/except 包裹，异常通过 app.show_error 提示。
-  - 整个页面只创建一个 ShredEngine 实例（self.engine），所有后台任务复用它，
-    这样「停止」按钮（engine.stop()）才能真正生效。
+  - D3：每个任务创建独立的局部 ShredEngine，并把当前引擎记在
+    self._active_engine；「停止」按钮只停当前任务，避免并发串台。
 """
 
 import os
@@ -23,21 +23,17 @@ from tkinter import ttk, filedialog
 
 from scanner import format_size
 from shredder import ShredEngine
+from page_base import PageBase, bind_tree_keyboard, grade_buttons
 
 
 _FONT = ("Microsoft YaHei", 9)
 
 
-class ShredderPage:
+class ShredderPage(PageBase):
     """文件粉碎页面控制器"""
 
     def __init__(self, app, parent):
-        self.app = app
-        self.parent = parent
-        self.TH = app.THEME
-
-        # 全局唯一的粉碎引擎：三个标签页共用
-        self.engine = ShredEngine()
+        super().__init__(app, parent)
 
         # 待粉碎清单（与 listbox 行一一对应）
         self.targets = []
@@ -53,6 +49,22 @@ class ShredderPage:
         self._busy = False
 
         self._build()
+
+    # ==================== D3：每任务独立引擎 ====================
+
+    def _new_engine(self):
+        """为当前任务创建局部引擎并登记，返回该引擎"""
+        engine = ShredEngine()
+        self._active_engine = engine
+        # 页面销毁时无条件 stop；切页时仅 stop 当前任务，避免串台
+        self.service_register(engine, stop_on_hide=True)
+        return engine
+
+    def _release_engine(self, engine):
+        """任务回调结束时释放引擎引用；引擎销毁由 PageBase 统一处理"""
+        if self._active_engine is engine:
+            self._active_engine = None
+        self._services = [(o, h) for o, h in self._services if o is not engine]
 
     # ==================== 界面搭建 ====================
 
@@ -78,6 +90,10 @@ class ShredderPage:
         self._build_tab_files(tab_files)
         self._build_tab_free_space(tab_free)
         self._build_tab_privacy(tab_privacy)
+
+        # D2：销毁绑定在本页 Notebook 上，而不是 app.content
+        self.bind_page_destroy([nb])
+        grade_buttons(self.parent, self.app.THEME)
 
     # ---------- 标签页 1：粉碎文件 ----------
 
@@ -309,6 +325,8 @@ class ShredderPage:
             headings=("选择", "来源", "路径", "大小", "说明"),
             height=12)
         self.privacy_tree.bind("<Button-1>", self._on_privacy_click)
+        # D5：键盘用户用空格/回车切换勾选
+        bind_tree_keyboard(self.privacy_tree, self._toggle_privacy_item)
 
         tk.Label(parent,
                  text="这些文件通常包含使用痕迹。普通删除后仍可能被恢复，因此建议使用粉碎。",
@@ -340,35 +358,7 @@ class ShredderPage:
         except Exception:
             pass
 
-    def _error(self, title, msg):
-        try:
-            self.app.show_error(title, msg)
-        except Exception:
-            pass
-
-    def _warn(self, title, msg):
-        try:
-            self.app.show_warning(title, msg)
-        except Exception:
-            pass
-
-    def _info(self, title, msg):
-        try:
-            self.app.show_info(title, msg)
-        except Exception:
-            pass
-
-    def _confirm(self, title, msg):
-        try:
-            return bool(self.app.ask_yes_no(title, msg))
-        except Exception:
-            return False
-
-    def _set_status(self, text):
-        try:
-            self.app.set_status(text)
-        except Exception:
-            pass
+    # D6：_error/_warn/_info/_confirm/_set_status 均继承自 PageBase
 
     def _reset_progress(self, bar, label):
         try:
@@ -382,7 +372,8 @@ class ShredderPage:
     def _load_algorithms(self):
         """从引擎读取算法列表，填充下拉框数据"""
         try:
-            algs = self.engine.get_algorithms()
+            # 算法表是静态数据：只读临时实例，不占用当前任务引擎
+            algs = ShredEngine().get_algorithms()
         except Exception as e:
             algs = []
             self._error("算法加载失败", f"无法读取覆写算法列表：{e}")
@@ -499,15 +490,18 @@ class ShredderPage:
         self._reset_progress(self.file_prog, self.file_prog_label)
         self._set_status("正在预览粉碎计划...")
 
+        engine = self._new_engine()
+
         def work(progress_cb):
             try:
-                self.engine.progress_callback = progress_cb
-                self.engine.reset_stop()
-                return self.engine.shred_files(paths, algorithm=alg, dry_run=True)
+                engine.progress_callback = progress_cb
+                engine.reset_stop()
+                return engine.shred_files(paths, algorithm=alg, dry_run=True)
             except Exception as e:
                 return {"_error": str(e)}
 
         def on_done(result):
+            self._release_engine(engine)
             if not isinstance(result, dict):
                 self._error("预览失败", "引擎未返回有效结果。")
                 return
@@ -523,7 +517,7 @@ class ShredderPage:
             self._set_status("预览完成")
             self._info("预览结果", msg)
 
-        self.app.run_async(work, on_done=on_done)
+        self.app.run_async(work, on_done=self.guard(on_done))
 
     def _start_shred_files(self):
         if self._busy:
@@ -544,11 +538,13 @@ class ShredderPage:
         self.file_result.config(text="正在粉碎...")
         self._set_status("正在粉碎文件...")
 
+        engine = self._new_engine()
+
         def work(progress_cb):
             try:
-                self.engine.progress_callback = progress_cb
-                self.engine.reset_stop()
-                return self.engine.shred_files(paths, algorithm=alg, dry_run=False)
+                engine.progress_callback = progress_cb
+                engine.reset_stop()
+                return engine.shred_files(paths, algorithm=alg, dry_run=False)
             except Exception as e:
                 return {"_error": str(e)}
 
@@ -560,6 +556,7 @@ class ShredderPage:
                 pass
 
         def on_done(result):
+            self._release_engine(engine)
             self._busy = False
             try:
                 self.file_shred_btn.config(state=tk.NORMAL)
@@ -593,7 +590,8 @@ class ShredderPage:
             self._set_status(msg)
             self._info("粉碎结果", detail)
 
-        self.app.run_async(work, on_done=on_done, on_progress=on_progress)
+        self.app.run_async(work, on_done=self.guard(on_done),
+                           on_progress=self.guard(on_progress))
 
     # ==================== 标签页 2：空闲空间擦除 ====================
 
@@ -603,15 +601,18 @@ class ShredderPage:
         self._reset_progress(self.fs_prog, self.fs_prog_label)
         self._set_status("正在预览空闲空间擦除...")
 
+        engine = self._new_engine()
+
         def work(progress_cb):
             try:
-                self.engine.progress_callback = progress_cb
-                self.engine.reset_stop()
-                return self.engine.write_free_space(drive, alg, dry_run=True)
+                engine.progress_callback = progress_cb
+                engine.reset_stop()
+                return engine.write_free_space(drive, alg, dry_run=True)
             except Exception as e:
                 return {"_error": str(e)}
 
         def on_done(result):
+            self._release_engine(engine)
             if not isinstance(result, dict):
                 self._error("预览失败", "引擎未返回有效结果。")
                 return
@@ -625,7 +626,7 @@ class ShredderPage:
             self._set_status("预览完成")
             self._info("预览结果", result.get("message") or msg)
 
-        self.app.run_async(work, on_done=on_done)
+        self.app.run_async(work, on_done=self.guard(on_done))
 
     def _start_free_space(self):
         drive = self._fs_drive()
@@ -646,11 +647,13 @@ class ShredderPage:
         self._reset_progress(self.fs_prog, self.fs_prog_label)
         self._set_status("正在擦除空闲空间...")
 
+        engine = self._new_engine()
+
         def work(progress_cb):
             try:
-                self.engine.progress_callback = progress_cb
-                self.engine.reset_stop()
-                return self.engine.write_free_space(drive, alg, dry_run=False)
+                engine.progress_callback = progress_cb
+                engine.reset_stop()
+                return engine.write_free_space(drive, alg, dry_run=False)
             except Exception as e:
                 return {"_error": str(e)}
 
@@ -662,6 +665,7 @@ class ShredderPage:
                 pass
 
         def on_done(result):
+            self._release_engine(engine)
             self._busy = False
             try:
                 self.fs_start_btn.config(state=tk.NORMAL)
@@ -683,7 +687,8 @@ class ShredderPage:
             else:
                 self._warn("擦除未完成", msg)
 
-        self.app.run_async(work, on_done=on_done, on_progress=on_progress)
+        self.app.run_async(work, on_done=self.guard(on_done),
+                           on_progress=self.guard(on_progress))
 
     def _fs_drive(self):
         try:
@@ -698,14 +703,17 @@ class ShredderPage:
         self.privacy_summary.config(text="正在扫描建议粉碎的文件...")
         self._set_status("正在扫描隐私文件...")
 
+        engine = self._new_engine()
+
         def work(progress_cb):
             try:
-                self.engine.progress_callback = progress_cb
-                return self.engine.scan_privacy_shred_targets()
+                engine.progress_callback = progress_cb
+                return engine.scan_privacy_shred_targets()
             except Exception as e:
                 return {"_error": str(e)}
 
         def on_done(result):
+            self._release_engine(engine)
             if not isinstance(result, list):
                 self.privacy_summary.config(text="扫描失败。")
                 self._error("扫描失败", "引擎未返回有效的扫描结果。")
@@ -739,7 +747,12 @@ class ShredderPage:
                 self.privacy_summary.config(text="未发现建议粉碎的文件")
                 self._set_status("扫描完成，未发现建议粉碎的文件")
 
-        self.app.run_async(work, on_done=on_done)
+        self.app.run_async(work, on_done=self.guard(on_done))
+
+    def _toggle_privacy_item(self, item):
+        """切换单行的勾选标记（鼠标与键盘共用）"""
+        cur = self.privacy_tree.set(item, "sel")
+        self.privacy_tree.set(item, "sel", "" if cur == "✓" else "✓")
 
     def _on_privacy_click(self, event):
         """点击第 1 列切换 ✓ 勾选"""
@@ -750,8 +763,7 @@ class ShredderPage:
                 return
             item = self.privacy_tree.identify_row(event.y)
             if item:
-                cur = self.privacy_tree.set(item, "sel")
-                self.privacy_tree.set(item, "sel", "" if cur == "✓" else "✓")
+                self._toggle_privacy_item(item)
         except Exception:
             pass
 
@@ -792,11 +804,13 @@ class ShredderPage:
         self.privacy_summary.config(text="正在粉碎选中项...")
         self._set_status("正在粉碎隐私文件...")
 
+        engine = self._new_engine()
+
         def work(progress_cb):
             try:
-                self.engine.progress_callback = progress_cb
-                self.engine.reset_stop()
-                return self.engine.shred_files(paths, algorithm=alg, dry_run=False)
+                engine.progress_callback = progress_cb
+                engine.reset_stop()
+                return engine.shred_files(paths, algorithm=alg, dry_run=False)
             except Exception as e:
                 return {"_error": str(e)}
 
@@ -808,6 +822,7 @@ class ShredderPage:
                 pass
 
         def on_done(result):
+            self._release_engine(engine)
             self._busy = False
             if not isinstance(result, dict):
                 self._error("粉碎失败", "引擎未返回有效结果。")
@@ -825,16 +840,17 @@ class ShredderPage:
             # 重新扫描，刷新清单
             self._scan_privacy()
 
-        self.app.run_async(work, on_done=on_done, on_progress=on_progress)
+        self.app.run_async(work, on_done=self.guard(on_done),
+                           on_progress=self.guard(on_progress))
 
     # ==================== 停止 ====================
 
     def _stop_engine(self):
-        try:
-            self.engine.stop()
+        """只停止当前任务持有的局部引擎，不影响其它任务"""
+        if self.stop_active_engine():
             self._set_status("已请求停止，当前操作会在完成当前文件/数据块后中断")
-        except Exception as e:
-            self._error("停止失败", str(e))
+        else:
+            self._set_status("当前没有正在运行的粉碎任务")
 
 
 def build(app, parent):

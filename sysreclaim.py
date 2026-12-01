@@ -160,20 +160,32 @@ class SysReclaimEngine:
                 ))
         return results
 
-    def delete_windows_old(self):
+    def delete_windows_old(self, targets=None, include_leftovers=False):
         """
         删除 Windows.old 与升级残留。
-        由于这些目录带特殊 ACL，直接 rmtree 常失败；失败时返回真实原因（不假装成功）。
+        A9：默认只删 Windows.old；升级残留必须 include_leftovers=True 或由
+        targets 显式逐项指定，避免用户只勾 Windows.old 却丢掉恢复环境。
         """
         if not is_admin():
-            return False, "需要管理员权限，请以管理员身份重启程序"
+            return False, "需要管理员权限，请确认以管理员身份运行本程序"
+
+        import hs_pathguard
+        leftovers = [os.path.join("C:\\", n) for n, _ in self.UPGRADE_LEFTOVER_DIRS]
+        legacy = ["C:\\Windows.old"] + leftovers
+        allowed = {hs_pathguard.norm(x) for x in legacy}
+        if targets is not None:
+            selected = []
+            for t in targets:
+                if hs_pathguard.norm(t) in allowed:
+                    selected.append(t)
+                else:
+                    return False, "拒绝越界的升级残留路径：" + str(t)
+        else:
+            selected = ["C:\\Windows.old"] + (leftovers if include_leftovers else [])
 
         freed = 0
         failed = []
-        targets = ["C:\\Windows.old"] + [
-            os.path.join("C:\\", n) for n, _ in self.UPGRADE_LEFTOVER_DIRS
-        ]
-        for path in targets:
+        for path in selected:
             if not os.path.exists(path):
                 continue
             size = get_size(path)
@@ -258,7 +270,7 @@ class SysReclaimEngine:
         这是高耗时操作（可能十几分钟到数十分钟）。
         """
         if not is_admin():
-            return False, "需要管理员权限，请以管理员身份重启程序"
+            return False, "需要管理员权限，请确认以管理员身份运行本程序"
 
         args = ["dism", "/Online", "/Cleanup-Image", "/StartComponentCleanup"]
         if reset_base:
@@ -437,23 +449,71 @@ class SysReclaimEngine:
                 "message": f"共 {len(norm)} 个还原点",
                 "points": norm, "storage": storage}
 
-    def delete_restore_points(self, mode="oldest"):
-        """
-        删除系统还原点。
-        mode: "oldest" 删除最旧的一个 / "all" 删除全部（保留最近一个通常更安全）
-        需要管理员权限。
+    @staticmethod
+    def list_shadow_copies():
+        """列出卷影副本（WMI），返回 [{id, install_date, description}]。"""
+        rows = _ps_csv("Get-CimInstance Win32_ShadowCopy | "
+                       "Select-Object ID,InstallDate,Description")
+        out = []
+        for row in rows:
+            sid = (row.get("ID") or "").strip()
+            if not sid:
+                continue
+            out.append({"id": sid,
+                        "install_date": (row.get("InstallDate") or "").strip(),
+                        "description": (row.get("Description") or "").strip()})
+        return out
+
+    @staticmethod
+    def is_system_restore_copy(description):
+        """A9：只认确认为系统还原点的副本；第三方备份一律不删。"""
+        low = (description or "").lower()
+        if not low:
+            return False
+        third_party = ("backup", "acronis", "macrium", "veeam", "easeus",
+                       "arbonian", "backupexec", "carbonite")
+        if any(k in low for k in third_party):
+            return False
+        positive = ("system restore", "系统还原", "checkpoint", "合枢", "heshu")
+        return any(k in low for k in positive)
+
+    def delete_restore_points(self, mode="oldest",
+                              confirm_system_restore_points=False,
+                              sequence_numbers=None):
+        """删除卷影副本。
+
+        A9：必须先确认 confirm_system_restore_points=True，且只删除 description
+        明确为系统还原点的副本；不再使用 vssadmin /oldest 或 /all 盲删。
+        mode 参数保留兼容，不再影响删除目标。
+        sequence_numbers 可进一步限定副本 ID 列表。
         """
         if not is_admin():
-            return False, "需要管理员权限，请以管理员身份重启程序"
-        if mode == "all":
+            return False, "需要管理员权限，请确认以管理员身份运行本程序"
+        if not confirm_system_restore_points:
+            return False, ("未确认卷影副本类型，已中止删除。"
+                           "请确认只删除系统还原点后再调用")
+        copies = self.list_shadow_copies()
+        confirmed = [c for c in copies if self.is_system_restore_copy(
+            c.get("description"))]
+        if sequence_numbers is not None:
+            wanted = {str(x).strip().lower() for x in sequence_numbers}
+            confirmed = [c for c in confirmed
+                         if str(c["id"]).strip().lower() in wanted]
+        if not confirmed:
+            return False, "未找到确认为系统还原点的卷影副本，未删除任何副本"
+        deleted, failed = 0, []
+        for c in confirmed:
             ok, out, err = _run(
-                ["vssadmin", "delete", "shadows", "/for=C:", "/all", "/quiet"], timeout=300)
-        else:
-            ok, out, err = _run(
-                ["vssadmin", "delete", "shadows", "/for=C:", "/oldest", "/quiet"], timeout=300)
-        if ok:
-            return True, "还原点已删除" if mode == "all" else "已删除最旧的还原点"
-        return False, f"删除失败：{(err or out)[:300]}"
+                ["vssadmin", "delete", "shadows", "/shadow=" + c["id"],
+                 "/quiet"], timeout=300)
+            if ok:
+                deleted += 1
+            else:
+                failed.append((c["id"], (err or out)[:200]))
+        msg = "已删除 %d 个确认为系统还原点的卷影副本" % deleted
+        if failed:
+            msg += "；%d 个失败：%s" % (len(failed), failed[0][1])
+        return deleted > 0, msg
 
     def set_restore_space_limit(self, percent=5):
         """限制还原点可占用的最大磁盘空间比例"""

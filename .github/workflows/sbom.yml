@@ -1,0 +1,48 @@
+name: SBOM
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+  # 每次发布 tag 生成 SBOM；手工触发用于演练
+
+permissions:
+  contents: read
+
+jobs:
+  sbom:
+    name: 生成 SBOM（CycloneDX）
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 版本一致性（SBOM 必须与 version.py 对齐）
+        run: python -m unittest tests.test_version_consistency -v
+
+      - name: 生成 SBOM
+        run: python tools/gen_sbom.py --out sbom.cdx.json
+
+      - name: 校验 SBOM 结构
+        run: |
+          python -c "import json;d=json.load(open('sbom.cdx.json',encoding='utf-8'));assert d['bomFormat']=='CycloneDX';assert d['specVersion']=='1.4';assert d['components'];print('components:',len(d['components']))"
+
+      - name: 展示组件摘要
+        shell: pwsh
+        run: |
+          $bom = Get-Content sbom.cdx.json -Raw | ConvertFrom-Json
+          Write-Host "serialNumber: $($bom.serialNumber)"
+          Write-Host "specVersion : $($bom.specVersion)"
+          $bom.components | ForEach-Object { Write-Host " - $($_.type) / $($_.name) @ $($_.version)" }
+
+      - name: 上传 SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-cyclonedx
+          path: sbom.cdx.json
+          if-no-files-found: error

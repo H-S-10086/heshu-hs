@@ -1,0 +1,16 @@
+# gitleaks 配置：在默认规则集之上加白名单。
+# 目标：保留对真实密钥的检出，同时不因为"测试向量 / 文档示例"反复误报。
+[extend]
+useDefault = true
+
+[allowlist]
+description = "测试向量与文档示例不是真实凭据；签名材料由工作流单独检查"
+paths = [
+  # 固定加密/协议向量，含大量看似随机的 base64/hex
+  '''tests/test_fix_crypto\.py''',
+  '''tests/test_fix_network\.py''',
+  # 文档里用占位符演示 token / 二维码字段
+  '''docs/.*\.md''',
+  '''PROTOCOL_V2_SPEC\.md''',
+  '''README\.md''',
+]

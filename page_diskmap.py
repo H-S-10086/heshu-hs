@@ -15,6 +15,7 @@ from tkinter import ttk
 
 from scanner import format_size
 from diskmap import DiskMapEngine, layout_treemap
+from page_base import bind_tree_keyboard, grade_buttons
 
 # 树图配色：按文件类型分类映射到一组柔和色
 TYPE_COLORS = {
@@ -70,6 +71,8 @@ class DiskMapPage:
         self.dup_result = None
         self.dup_rows = []
         self.type_filter = None       # 大文件排行的类型筛选（None 表示全部）
+        self._engine_ref = None
+        self._analysis_cancelled = False
 
     # ==================== 界面搭建 ====================
 
@@ -88,6 +91,49 @@ class DiskMapPage:
         self._build_tab_analysis(tab1)
         self._build_tab_duplicates(tab2)
         self._build_tab_largest(tab3)
+        grade_buttons(self.parent, self.app.THEME)
+        # 切页回来后恢复上一次分析结果 / 继续等待后台分析完成
+        self._restore_analysis()
+
+    def _restore_analysis(self):
+        res = getattr(self.app, "_diskmap_last_result", None)
+        if res is not None and not getattr(self.app, "_diskmap_running", False):
+            try:
+                self.analysis = res
+                self.node_stack = [res["tree"]]
+                self.render_current()
+                self.progress["value"] = 100
+                self.progress_label.config(text="上次分析结果")
+                return
+            except Exception:
+                pass
+        if getattr(self.app, "_diskmap_running", False):
+            try:
+                self.progress_label.config(text="分析进行中…（切页不会停止）")
+            except Exception:
+                pass
+            self._poll_analysis()
+
+    def _poll_analysis(self):
+        try:
+            if not self.notebook.winfo_exists():
+                return
+        except Exception:
+            return
+        if getattr(self.app, "_diskmap_running", False):
+            self.app.root.after(1000, self._poll_analysis)
+            return
+        res = getattr(self.app, "_diskmap_last_result", None)
+        if res is None:
+            return
+        try:
+            self.analysis = res
+            self.node_stack = [res["tree"]]
+            self.render_current()
+            self.progress["value"] = 100
+            self.progress_label.config(text="分析完成")
+        except Exception:
+            pass
 
     # ---------- 标签页 1：空间分析 ----------
 
@@ -232,6 +278,8 @@ class DiskMapPage:
                       "可释放"),
             height=14)
         self.dup_tree.bind("<Button-1>", self.on_dup_click)
+        # D5：空格/回车切换当前行勾选
+        bind_tree_keyboard(self.dup_tree, self._toggle_dup_item)
 
         self.app.hint(parent,
                       "规则：每组重复文件中保留路径排序最靠前的一个，其余可删除。"
@@ -283,6 +331,9 @@ class DiskMapPage:
         self.progress["value"] = 0
         self.progress_label.config(text="正在分析...")
         self.summary_label.config(text=f"正在分析 {root} ...（首次分析大目录可能较慢）")
+        self._analysis_cancelled = False
+        self.app._diskmap_running = True
+        self.app._diskmap_last_result = None
 
         engine = DiskMapEngine()
 
@@ -291,24 +342,49 @@ class DiskMapPage:
             return engine.analyze(root, max_depth=depth)
 
         def on_progress(percent, msg):
-            self.progress["value"] = percent
-            self.progress_label.config(text=msg)
+            if getattr(self, "_analysis_cancelled", False):
+                return
+            try:
+                if not self.notebook.winfo_exists():
+                    return
+                self.progress["value"] = percent
+                self.progress_label.config(text=msg)
+            except Exception:
+                pass
 
         def on_done(result):
-            self.analysis = result
-            self.progress["value"] = 100
-            self.progress_label.config(text="分析完成")
-            self.node_stack = [result["tree"]]
-            self.render_current()
+            self.app._diskmap_running = False
+            self.app._diskmap_engine = None
+            if getattr(self, "_analysis_cancelled", False):
+                return
+            self.app._diskmap_last_result = result
+            try:
+                if not self.notebook.winfo_exists():
+                    return
+                self.analysis = result
+                self.progress["value"] = 100
+                self.progress_label.config(text="分析完成")
+                self.node_stack = [result["tree"]]
+                self.render_current()
+            except Exception:
+                pass
 
         self._engine_ref = engine
+        self.app._diskmap_engine = engine
         self.app.run_async(work, on_done=on_done, on_progress=on_progress)
 
     def stop_analysis(self):
-        engine = getattr(self, "_engine_ref", None)
+        self._analysis_cancelled = True
+        self.app._diskmap_running = False
+        engine = (getattr(self, "_engine_ref", None)
+                  or getattr(self.app, "_diskmap_engine", None))
         if engine:
             engine.stop()
-        self.progress_label.config(text="已请求停止")
+        self.app._diskmap_engine = None
+        try:
+            self.progress_label.config(text="已停止")
+        except Exception:
+            pass
 
     def go_up(self):
         if len(self.node_stack) > 1:
@@ -557,6 +633,11 @@ class DiskMapPage:
             text=f"共扫描 {result.get('scanned', 0)} 个文件，发现 {len(self.dup_rows)} 组重复，"
                  f"可释放 {format_size(result.get('total_wasted', 0))}")
 
+    def _toggle_dup_item(self, item):
+        """切换单行的勾选标记（鼠标与键盘共用）"""
+        cur = self.dup_tree.set(item, "sel")
+        self.dup_tree.set(item, "sel", "" if cur == "✓" else "✓")
+
     def on_dup_click(self, event):
         try:
             if self.dup_tree.identify_region(event.x, event.y) != "cell":
@@ -565,8 +646,7 @@ class DiskMapPage:
                 return
             item = self.dup_tree.identify_row(event.y)
             if item:
-                cur = self.dup_tree.set(item, "sel")
-                self.dup_tree.set(item, "sel", "" if cur == "✓" else "✓")
+                self._toggle_dup_item(item)
         except Exception:
             pass
 

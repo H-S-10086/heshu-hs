@@ -752,7 +752,7 @@ class StartupPage:
         self.auto_status.pack(anchor=tk.W)
 
         tk.Label(parent,
-                 text="说明：计划任务名称固定为「C盘清理大师-自动清理」；"
+                 text="说明：计划任务名称固定为「合枢HS-自动清理」；"
                       "创建和删除计划任务都需要管理员权限，请以管理员身份运行本程序。\n"
                       "自动清理默认只清系统垃圾，不会删除微信/QQ 接收的文件；"
                       "如确需清理社交缓存，请在脚本参数后追加 --include-social（只清 30 天前的文件）。",
@@ -765,14 +765,21 @@ class StartupPage:
         when = "daily" if self.auto_freq_var.get() == "每天" else "weekly"
         time_str = self.auto_time_var.get().strip()
 
-        if not script:
-            self.app.show_warning("提示", "请填写清理脚本的路径。")
-            return
-        if not os.path.isfile(script):
-            self.app.show_warning("提示", "脚本文件不存在：%s" % script)
+        # A12：打包版脚本是 '"<exe>" --auto-clean'，不能整串 isfile
+        from auto_clean_runner import validate_auto_clean_script
+        ok, msg = validate_auto_clean_script(script)
+        if not ok:
+            self.app.show_warning("提示", msg)
             return
 
         self.auto_status.config(text="正在创建计划任务...", fg=self.app.THEME.TEXT_LIGHT)
+        # P2：修改前记录原值，便于恢复
+        try:
+            from hs_safety import snapshot_scheduled_task
+            self._auto_task_snapshot = snapshot_scheduled_task(
+                "合枢HS-自动清理")
+        except Exception:
+            self._auto_task_snapshot = ""
 
         def work(_progress_cb):
             try:
@@ -796,11 +803,18 @@ class StartupPage:
         """删除定时自动清理计划任务"""
         if not self.app.ask_yes_no(
                 "确认删除",
-                "即将删除自动清理计划任务「C盘清理大师-自动清理」。\n"
+                "即将删除自动清理计划任务「合枢HS-自动清理」。\n"
                 "删除后系统将不再自动清理，是否继续？"):
             return
 
         self.auto_status.config(text="正在删除计划任务...", fg=self.app.THEME.TEXT_LIGHT)
+        # P2：删除前记录原任务 XML，便于恢复
+        try:
+            from hs_safety import snapshot_scheduled_task
+            self._auto_task_snapshot = snapshot_scheduled_task(
+                "合枢HS-自动清理")
+        except Exception:
+            self._auto_task_snapshot = ""
 
         def work(_progress_cb):
             try:

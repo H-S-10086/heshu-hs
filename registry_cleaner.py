@@ -159,7 +159,12 @@ def _strip_mui_suffix(name):
 
 
 def _extract_cmd_exe(cmd):
-    """从命令行字符串中提取可执行文件路径（粗粒度解析，含引号与参数场景）"""
+    """从命令行字符串中提取可执行文件路径。
+
+    A8：未加引号的 'C:\\Program Files\\Foo\\app.exe --flag' 旧实现会按第一个
+    空格截成 'C:\\Program'，导致误判为失效启动项/卸载项。这里从左到右逐步
+    合并 token，命中真实存在的文件或以 .exe 结尾的前缀即停止。
+    """
     try:
         if not isinstance(cmd, str):
             return ""
@@ -168,18 +173,35 @@ def _extract_cmd_exe(cmd):
             return ""
         if c.startswith('"'):
             end = c.find('"', 1)
-            exe = c[1:end] if end > 0 else c[1:].strip()
-        else:
-            idx = c.find(" ")
-            exe = c[:idx] if idx > 0 else c
-        return os.path.expandvars(exe.strip())
+            exe = c[1:end] if end > 0 else c[1:]
+            return os.path.expandvars(exe.strip())
+        parts = c.split()
+        if not parts:
+            return ""
+        for i in range(1, len(parts) + 1):
+            cand = os.path.expandvars(" ".join(parts[:i])).strip().strip('"')
+            if not cand:
+                continue
+            if os.path.isfile(cand) or cand.lower().endswith(".exe"):
+                return cand
+        return os.path.expandvars(parts[0])
     except Exception:
         return ""
 
 
+def _font_dirs():
+    """A8：系统字体 + 每用户字体目录都要检查。"""
+    dirs = [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Fonts")]
+    for key in ("LOCALAPPDATA", "APPDATA"):
+        base = os.environ.get(key)
+        if base:
+            dirs.append(os.path.join(base, "Microsoft", "Windows", "Fonts"))
+    return [d for d in dict.fromkeys(dirs) if d]
+
+
 def _fonts_dir():
-    """字体文件所在目录"""
-    return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Fonts")
+    """兼容旧 API：返回系统字体目录（完整检查请用 _font_dirs）。"""
+    return _font_dirs()[0]
 
 
 def _read_dword(hive, subkey, value_name):
@@ -446,12 +468,13 @@ class RegistryEngine:
                 return False
 
             if strategy == "fonts_values":
-                # 字体键：值数据是字体文件名，检查 Fonts 目录下是否存在
+                # A8：每用户字体目录也要检查，命中任一目录即视为有效
                 if isinstance(data, str):
-                    fn = data.strip()
+                    fn = data.strip().strip('"')
                     if not fn:
                         return False
-                    return not os.path.exists(os.path.join(_fonts_dir(), fn))
+                    return not any(os.path.exists(os.path.join(d, fn))
+                                   for d in _font_dirs())
                 return False
         except Exception:
             return False
@@ -800,13 +823,15 @@ class RegistryEngine:
 
     # ==================== 备份与还原 ====================
 
-    def backup_registry(self, backup_dir=None):
+    def backup_registry(self, backup_dir=None, strict=False):
         """
         用 reg.exe export 导出关键根键到备份文件。
 
         说明：导出操作本身只需读取权限，一般无需管理员；
         但导出 HKLM\\SOFTWARE 时若部分子键不可访问，导出文件可能不完整。
         返回 (成功, 备份文件路径字符串或错误信息)。
+        P2：strict=True 时生成 SHA-256 校验清单并校验，校验失败即返回 False；
+        同时按 hs_safety.MAX_BACKUPS 保留最近备份。
         """
         try:
             if backup_dir is None:
@@ -835,11 +860,31 @@ class RegistryEngine:
                 except Exception as e:
                     errors.append(f"{root} 导出异常: {e}")
 
-            if files:
-                return True, "; ".join(files)
-            return False, "备份失败：" + ("；".join(errors) if errors else "未生成任何备份文件")
+            if not files:
+                return False, "备份失败：" + ("；".join(errors) if errors else "未生成任何备份文件")
+            if strict:
+                try:
+                    import hs_safety
+                    for f in files:
+                        hs_safety.write_backup_sidecar(f)
+                        good, why = hs_safety.verify_backup(f)
+                        if not good:
+                            return False, "备份校验失败：%s（%s）" % (f, why)
+                    hs_safety.prune_backups(backup_dir)
+                except Exception as e:
+                    return False, "备份校验/保留策略失败：" + str(e)
+            return True, "; ".join(files)
         except Exception as e:
             return False, f"备份注册表失败: {e}"
+
+    def backup_then_clean(self, items, backup_dir=None):
+        """A6：先严格备份并校验；任何失败都中止，绝不零备份直接删注册表。"""
+        ok, info = self.backup_registry(backup_dir=backup_dir, strict=True)
+        if not ok:
+            return 0, ["注册表备份失败，已中止清理：" + str(info)]
+        cnt, logs = self.clean_registry_items(items)
+        logs.insert(0, "注册表已备份并校验：" + str(info))
+        return cnt, logs
 
     def restore_registry(self, backup_file):
         """

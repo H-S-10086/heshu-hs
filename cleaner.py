@@ -51,21 +51,20 @@ def is_admin():
         return False
 
 
-def run_as_admin():
-    """请求管理员权限重启（UAC）"""
-    try:
-        params = " ".join(f'"{a}"' for a in __import__('sys').argv)
-        ctypes.windll.shell32.ShellExecuteW(None, "runas", __import__('sys').executable, params, None, 1)
-        return True
-    except Exception:
-        return False
-
-
 class CleanEngine:
     """垃圾清理引擎"""
 
-    def __init__(self, progress_callback=None):
+    def __init__(self, progress_callback=None, guard=None, quarantine=None):
         self.progress_callback = progress_callback
+        # P2：通用清理也可接入护栏；不传时至少用 hs_pathguard.critical_guard
+        self.guard = guard
+        # A4：隔离区默认由 HESHU_QUARANTINE=1 打开；显式参数优先
+        if quarantine is None:
+            quarantine = os.environ.get("HESHU_QUARANTINE", "0") == "1"
+        self.quarantine = bool(quarantine)
+        self.manifest = None
+        self._quarantine = None
+        self.quarantined_bytes = 0
         # 最近一次清理中被占用 / 无权限的文件，供界面提示
         self.last_skipped = []
 
@@ -78,36 +77,88 @@ class CleanEngine:
 
     # ==================== 通用清理 ====================
 
-    def clean_directory_contents(self, path, min_age_days=0):
+    def _guard_ok(self, path):
+        """P2：通用清理统一过护栏；显式 guard 优先，否则用最低护栏。"""
+        import hs_pathguard
+        checks = [hs_pathguard.critical_guard]
+        if self.guard is not None:
+            checks.append(self.guard)
+        for fn in checks:
+            try:
+                ok, why = fn(path)
+            except Exception as e:
+                ok, why = False, str(e)
+            if not ok:
+                self._skip(path, "安全护栏拦截：" + str(why))
+                return False
+        return True
+
+    def _remove_one(self, path, quarantine=False):
+        """删除或隔离单个文件，返回字节数。"""
+        st = os.stat(path, follow_symlinks=False)
+        sz = st.st_size
+        q = None
+        if quarantine:
+            if self._quarantine is None:
+                from hs_safety import Quarantine
+                self._quarantine = Quarantine()
+            q = self._quarantine
+        if q is not None:
+            dest = q.move(path)
+            if self.manifest is not None:
+                self.manifest.add_deleted(path, sz, dest)
+        else:
+            try:
+                os.remove(path)
+            except PermissionError:
+                os.chmod(path, stat.S_IWRITE)
+                os.remove(path)
+        return sz
+
+    def clean_directory_contents(self, path, min_age_days=0, quarantine=False):
         """
         清空目录内容（保留目录本身），返回**真正删除成功**的字节数。
 
         不再"先算大小再 rmtree(ignore_errors=True)"——被浏览器/微信占用的文件
         删不掉却仍计入释放量，会让用户误以为释放了很多空间。
+        A1/P2：topdown 遍历并剪掉 junction 子目录，目标先过护栏。
         """
         freed = 0
-        if not os.path.isdir(path):
+        if not os.path.isdir(path) or not self._guard_ok(path):
             return 0
+        import hs_pathguard
+        if hs_pathguard.is_junction(path):
+            self._skip(path, "安全护栏拦截：拒绝 junction 作为清理目标")
+            return 0
+        quarantine = self.quarantine if quarantine is None else quarantine
         cutoff = time.time() - min_age_days * 86400 if min_age_days > 0 else 0
 
-        for root, dirs, files in os.walk(path, topdown=False,
+        walked = []
+        for root, dirs, files in os.walk(path, topdown=True,
                                          onerror=lambda e: None):
+            dirs[:] = [d for d in dirs
+                       if not hs_pathguard.is_junction(os.path.join(root, d))]
+            walked.append((root, list(dirs), files))
+        for root, dirs, files in reversed(walked):
             for name in files:
                 full = os.path.join(root, name)
                 try:
                     st = os.stat(full, follow_symlinks=False)
                     if cutoff and st.st_mtime > cutoff:
                         continue          # 太新的文件保留（自动清理的年龄阈值）
-                    sz = st.st_size
+                    sz = self._remove_one(full, quarantine)
+                    if quarantine:
+                        self.quarantined_bytes += sz
+                    else:
+                        freed += sz
+                except (OSError, PermissionError) as e:
                     try:
-                        os.remove(full)
-                    except PermissionError:
-                        # 只读文件去掉只读属性后再试一次
-                        os.chmod(full, stat.S_IWRITE)
-                        os.remove(full)
-                    freed += sz
-                except (OSError, PermissionError):
-                    self._skip(full, "被占用或无权限")
+                        import hs_cleancore
+                        cat, why = hs_cleancore.classify_error(e)
+                        self._skip(full, "%s：%s" % (
+                            hs_cleancore.CATEGORY_LABEL.get(cat, cat), why))
+                    except Exception:
+                        self._skip(full, "被占用或无权限")
             for name in dirs:
                 try:
                     os.rmdir(os.path.join(root, name))
@@ -115,31 +166,47 @@ class CleanEngine:
                     pass
         return freed
 
-    def clean_file(self, path, min_age_days=0):
+    def clean_file(self, path, min_age_days=0, quarantine=False):
         """删除单个文件，返回真正释放的字节数"""
+        if not self._guard_ok(path):
+            return 0
+        quarantine = self.quarantine if quarantine is None else quarantine
         try:
             st = os.stat(path, follow_symlinks=False)
             if min_age_days > 0 and st.st_mtime > time.time() - min_age_days * 86400:
                 return 0
-            sz = st.st_size
-            try:
-                os.remove(path)
-            except PermissionError:
-                os.chmod(path, stat.S_IWRITE)
-                os.remove(path)
+            sz = self._remove_one(path, quarantine)
+            if quarantine:
+                self.quarantined_bytes += sz
+                return 0
             return sz
-        except (OSError, PermissionError):
-            self._skip(path, "被占用或无权限")
+        except (OSError, PermissionError) as e:
+            try:
+                import hs_cleancore
+                cat, why = hs_cleancore.classify_error(e)
+                self._skip(path, "%s：%s" % (
+                    hs_cleancore.CATEGORY_LABEL.get(cat, cat), why))
+            except Exception:
+                self._skip(path, "被占用或无权限")
             return 0
 
-    def clean_results(self, scan_results, social_min_age_days=0):
+    def clean_results(self, scan_results, social_min_age_days=0,
+                      quarantine=None, guard=None):
         """
         根据扫描结果列表执行清理，返回实际释放总字节。
 
         social_min_age_days > 0 时，社交软件缓存只删除早于该天数的文件，
         用于计划任务里"只清 30 天前的聊天缓存"。
+        A4：quarantine=True 时普通文件清理走隔离区（默认取 self.quarantine）。
+        A3：回收站只由显式 empty_recycle_bin* API 处理，不再在这里清空。
         """
         self.last_skipped = []
+        self._quarantine = None
+        self.quarantined_bytes = 0
+        if quarantine is not None:
+            self.quarantine = bool(quarantine)
+        if guard is not None:
+            self.guard = guard
         total_freed = 0
         total = len(scan_results)
         for i, r in enumerate(scan_results):
@@ -153,20 +220,10 @@ class CleanEngine:
                          if p.strip()]
             age = social_min_age_days if getattr(r, "social", False) else 0
 
-            if r.path in ("回收站(所有盘符)", "浏览器缓存目录"):
-                # 特殊处理
-                if r.source == "回收站":
-                    freed = self.empty_recycle_bin()
-                else:
-                    # 浏览器缓存按目录清理
-                    freed = 0
-                    local_appdata = os.environ.get('LOCALAPPDATA', '')
-                    for cache_dir in [
-                        os.path.join(local_appdata, 'Google', 'Chrome', 'User Data', 'Default', 'Cache'),
-                        os.path.join(local_appdata, 'Microsoft', 'Edge', 'User Data', 'Default', 'Cache'),
-                    ]:
-                        if os.path.exists(cache_dir):
-                            freed += self.clean_directory_contents(cache_dir)
+            if r.path == "回收站(所有盘符)" and r.source == "回收站":
+                # A3：回收站不再随普通清理一起清空；必须显式调用专用 API
+                self._skip(r.path, "回收站需显式调用 empty_recycle_bin 系列 API")
+                continue
             elif r.category == "系统大文件":
                 # 大文件不自动删除，跳过
                 continue
@@ -180,10 +237,14 @@ class CleanEngine:
                 # 通用：按 paths 列表逐个清理（不再依赖分号字符串）
                 freed = 0
                 for p in paths:
+                    if not self._guard_ok(p):
+                        continue
                     if os.path.isdir(p):
-                        freed += self.clean_directory_contents(p, min_age_days=age)
+                        freed += self.clean_directory_contents(
+                            p, min_age_days=age, quarantine=self.quarantine)
                     elif os.path.isfile(p):
-                        freed += self.clean_file(p, min_age_days=age)
+                        freed += self.clean_file(
+                            p, min_age_days=age, quarantine=self.quarantine)
 
             total_freed += freed
             percent = int((i + 1) / total * 100) if total > 0 else 100
@@ -223,21 +284,72 @@ class CleanEngine:
         after = self._recycle_bin_size()
         return max(0, before - after)
 
-    def disable_hibernation(self):
-        """关闭休眠（释放 hiberfil.sys），返回实际释放的字节数"""
-        hiber = os.path.join('C:\\', 'hiberfil.sys')
-        size = 0
-        if os.path.exists(hiber):
+    @staticmethod
+    def recycle_bin_items():
+        """列出当前可访问回收站中 $I 元数据文件（mtime 即删除时间）。"""
+        items = []
+        for drive in ("C:", "D:", "E:", "F:"):
+            root = os.path.join(drive + os.sep, "$Recycle.Bin")
+            if not os.path.isdir(root):
+                continue
             try:
-                size = os.path.getsize(hiber)
-            except (OSError, PermissionError):
-                pass
+                for sid in os.listdir(root):
+                    d = os.path.join(root, sid)
+                    if not os.path.isdir(d):
+                        continue
+                    for n in os.listdir(d):
+                        if n.startswith("$I"):
+                            p = os.path.join(d, n)
+                            try:
+                                items.append((p, os.path.getmtime(p)))
+                            except OSError:
+                                pass
+            except OSError:
+                continue
+        return items
+
+    def recycle_bin_min_age_days(self):
+        """回收站中最"年轻"条目的天数；空站返回 None。"""
+        items = self.recycle_bin_items()
+        if not items:
+            return None
+        return max(0.0, (time.time() - max(t for _, t in items)) / 86400.0)
+
+    def empty_recycle_bin_if_older_than(self, days, dry_run=False):
+        """A3：显式 opt-in + N 天阈值；任一条目不够旧则整站跳过。
+
+        返回 (是否执行/可执行, 说明, 条目数)。
+        """
+        days = max(0, int(days))
+        items = self.recycle_bin_items()
+        if not items:
+            return True, "回收站为空，无需清空", 0
+        age = self.recycle_bin_min_age_days()
+        if age is None or age < days:
+            return False, ("回收站含 %d 天内的条目（最年轻 %.1f 天），已跳过清空"
+                           % (days, age or 0)), len(items)
+        if dry_run:
+            return True, ("预览：将清空 %d 个条目（最年轻 %.1f 天）" % (len(items), age)), len(items)
+        freed = self.empty_recycle_bin()
+        return True, "已清空回收站 %d 个条目，释放 %d B" % (len(items), freed), len(items)
+
+    def disable_hibernation(self):
+        """关闭休眠（释放 hiberfil.sys），校验 powercfg 返回码与文件实际消失"""
+        hiber = os.path.join(os.environ.get('SystemDrive', 'C:') + os.sep,
+                             'hiberfil.sys')
+        size = 0
         try:
-            # powercfg -h off
-            subprocess.run(['powercfg', '/h', 'off'],
-                           capture_output=True, timeout=30)
+            size = os.path.getsize(hiber)
+        except (OSError, PermissionError):
+            pass
+        try:
+            proc = subprocess.run(['powercfg', '/h', 'off'],
+                                  capture_output=True, timeout=30)
+            if proc.returncode != 0:
+                self._emit(50, "关闭休眠失败（powercfg 返回非零），未释放空间")
+                return 0
             self._emit(50, "已关闭休眠功能，hiberfil.sys 将被删除")
-            return size
+            return size if not os.path.exists(hiber) else 0
         except Exception as e:
             self._emit(50, f"关闭休眠失败: {e}")
             return 0
@@ -334,22 +446,45 @@ class CleanEngine:
 
     def move_pagefile(self, target_drive='D'):
         """
-        将虚拟内存从C盘转移到目标盘。
-        需要管理员权限，修改后需重启生效。
+        将虚拟内存从 C 盘转移到目标盘。
+        目标盘必须是固定磁盘且 NTFS；U 盘/移动硬盘/网络盘一律拒绝。
+        完全移除系统盘页文件后，蓝屏将无法生成内核转储。
         """
         try:
-            # 通过注册表设置页面文件
+            drive = str(target_drive).rstrip(':\\').upper()
+            if not drive:
+                return False
+            root = drive + ':\\'
+            if os.name == 'nt':
+                k32 = ctypes.windll.kernel32
+                k32.GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
+                k32.GetDriveTypeW.restype = ctypes.c_uint
+                if k32.GetDriveTypeW(root) != 3:      # DRIVE_FIXED
+                    self._emit(90, f"{drive}: 不是固定磁盘，已取消")
+                    return False
+                fs = ctypes.create_unicode_buffer(64)
+                k32.GetVolumeInformationW.argtypes = [
+                    ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_ulong,
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_wchar_p, ctypes.c_ulong]
+                k32.GetVolumeInformationW.restype = ctypes.c_int
+                ok = k32.GetVolumeInformationW(root, None, 0, None, None,
+                                               None, fs, 64)
+                if ok and fs.value and fs.value.upper() != 'NTFS':
+                    self._emit(90, f"{drive}: 文件系统为 {fs.value}（需要 NTFS），已取消")
+                    return False
             import winreg
             key = winreg.OpenKey(
                 winreg.HKEY_LOCAL_MACHINE,
                 r'SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management',
                 0, winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY
             )
-            # 让目标盘接管页面文件（0 0 表示由系统自动管理大小）
             winreg.SetValueEx(key, "PagingFiles", 0, winreg.REG_MULTI_SZ,
-                              [f"{target_drive}:\\pagefile.sys 0 0"])
+                              [f"{drive}:\\pagefile.sys 0 0"])
             winreg.CloseKey(key)
-            self._emit(90, f"虚拟内存已设置转移到 {target_drive}: 盘，重启后生效")
+            self._emit(90, f"虚拟内存已设置转移到 {drive}: 盘，重启后生效。"
+                           "注意：完全移除系统盘页文件后，蓝屏将无法生成内核转储；"
+                           "如需排障能力，请保留系统盘一个小页文件。")
             return True
         except Exception as e:
             self._emit(90, f"虚拟内存转移失败: {e}")
@@ -358,20 +493,24 @@ class CleanEngine:
     # ==================== 磁盘碎片整理 ====================
 
     def defragment(self, drive='C'):
-        """磁盘碎片整理"""
+        """
+        磁盘碎片整理。
+        用 subprocess.run 而非 Popen(PIPE)+wait：避免输出塞满管道导致死锁，
+        超时由 run 自动终止子进程，不留孤儿。
+        """
         try:
             self._emit(10, f"开始整理 {drive}: 盘碎片...")
-            proc = subprocess.Popen(
+            proc = subprocess.run(
                 ['defrag', f'{drive}:', '/O', '/U', '/V'],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True
+                capture_output=True, text=True, timeout=1800
             )
-            # 简单等待完成
-            proc.wait(timeout=600)
-            self._emit(100, f"{drive}: 盘碎片整理完成")
-            return True
+            if proc.returncode == 0:
+                self._emit(100, f"{drive}: 盘碎片整理完成")
+                return True
+            self._emit(100, f"碎片整理未成功（defrag 返回码 {proc.returncode}）")
+            return False
         except subprocess.TimeoutExpired:
-            self._emit(100, "碎片整理超时，请稍后重试")
+            self._emit(100, "碎片整理超时，已终止后台 defrag 进程")
             return False
         except Exception as e:
             self._emit(100, f"碎片整理失败: {e}")

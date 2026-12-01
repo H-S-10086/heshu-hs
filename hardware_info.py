@@ -869,6 +869,8 @@ class HardwareEngine:
         if not self._is_admin():
             return False, "需要管理员权限"
         letter = self._strip_colon(drive)
+        if len(letter) != 1 or not letter.isalpha():
+            return False, "盘符无效"
         cmd = f"echo Y | chkdsk {letter}: /F /R"
         rc, out, err = self._run_cmd(cmd, timeout=30, shell=True)
         text = (out or "") + (err or "")

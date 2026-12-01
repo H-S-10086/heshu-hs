@@ -34,6 +34,8 @@ import re
 import json
 import time
 import socket
+import hashlib
+import tempfile
 import threading
 import mimetypes
 import urllib.parse
@@ -41,6 +43,9 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ws_server import is_websocket_request, perform_handshake
+import hs_crypto
+import hs_netguard
+from hs_history import HistoryStore
 
 
 # ==================== 配置常量 ====================
@@ -49,33 +54,23 @@ DEFAULT_PORT = 8080
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024      # 单次上传上限 4GB
 CHUNK = 64 * 1024
 MAX_TEXT_LEN = 200 * 1024                      # 单条文字上限 200KB
+MAX_CONNECTIONS = 64                           # 全局连接上限
+GC_INTERVAL = 3600                             # .hs-partial GC 周期（秒）
+
+# 必须 HTTP 签名（且失败时不执行业务逻辑）的路径
+SIGNED_GET_PREFIXES = ("/download/", "/api/preview/")
+SIGNED_GET_PATHS = ("/api/files", "/api/messages", "/api/texts")
+SIGNED_POST_PATHS = ("/api/text", "/api/upload", "/api/upload_begin",
+                     "/api/upload_chunk", "/api/upload_finish", "/api/revoke",
+                     "/api/message_delete", "/api/messages_clear")
 
 
 def is_private_ip(ip):
     """
     判断是否为局域网/本机地址。只允许这些来源访问传输服务。
+    委托 hs_netguard：覆盖 Tailscale/CGNAT 100.64/10、IPv6 ULA 与 IPv4-mapped。
     """
-    if not ip:
-        return False
-    ip = ip.split("%")[0]  # 去掉 IPv6 的 zone id
-    if ip in ("127.0.0.1", "::1", "localhost"):
-        return True
-    if ip.startswith("fe80:"):          # IPv6 链路本地
-        return True
-    if ip.startswith("192.168."):
-        return True
-    if ip.startswith("10."):
-        return True
-    if ip.startswith("169.254."):       # 链路本地
-        return True
-    m = re.match(r"^172\.(\d{1,3})\.", ip)
-    if m:
-        try:
-            second = int(m.group(1))
-            return 16 <= second <= 31
-        except ValueError:
-            return False
-    return False
+    return hs_netguard.is_lan_ip(ip)
 
 
 def port_in_use(port):
@@ -100,28 +95,10 @@ def port_in_use(port):
 
 
 def safe_filename(name):
-    r"""
-    清洗文件名，防止路径穿越。
-    - 去掉目录部分（../、..\、绝对路径）
-    - 去掉 Windows 非法字符
-    - 空名回退为 unknown
     """
-    if not name:
-        return "unknown"
-    # 统一分隔符后只取最后一段
-    name = str(name).replace("\\", "/")
-    name = name.split("/")[-1]
-    name = name.replace("\x00", "")
-    # 去掉 Windows 不允许的字符
-    name = re.sub(r'[<>:"|?*\x00-\x1f]', "_", name)
-    name = name.strip(" .")
-    if not name or name in (".", ".."):
-        return "unknown"
-    # 长度限制（保留扩展名）
-    if len(name) > 180:
-        stem, ext = os.path.splitext(name)
-        name = stem[:170] + ext[:10]
-    return name
+    清洗文件名，防止路径穿越、Windows 保留设备名与双向控制符伪装。
+    """
+    return hs_netguard.safe_filename_v2(name)
 
 
 def get_local_ips():
@@ -151,6 +128,28 @@ def get_local_ips():
     except Exception:
         pass
     return ips
+
+
+def local_host_aliases():
+    """Host 校验允许的本机名/地址集合（含多网卡、USB 共享、热点、Tailscale）"""
+    try:
+        return hs_netguard.local_aliases(get_local_ips())
+    except Exception:
+        return hs_netguard.local_aliases()
+
+
+class DualStackHTTPServer(ThreadingHTTPServer):
+    """优先 IPv6 双栈监听；不支持时由调用方回退 IPv4"""
+
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        if hasattr(socket, "IPV6_V6ONLY"):
+            try:
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            except Exception:
+                pass
+        return ThreadingHTTPServer.server_bind(self)
 
 
 # ==================== 流式 multipart 解析 ====================
@@ -288,6 +287,21 @@ class _MultipartStream:
                 progress_cb(written)
 
 
+class _FieldBuffer(io.BytesIO):
+    """普通表单字段的缓冲区：只保留前 64 KiB，防止超大字段占满内存。"""
+
+    MAX_FIELD = 64 * 1024
+
+    def write(self, b):
+        room = self.MAX_FIELD - self.tell()
+        if room <= 0:
+            return len(b)
+        if len(b) > room:
+            super().write(b[:room])
+            return len(b)
+        return super().write(b)
+
+
 def parse_content_disposition(value):
     """
     从 Content-Disposition 里解析 filename 和 name。
@@ -320,107 +334,170 @@ MOBILE_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-<title>传输助手</title>
+<title>合枢 HS · 手机互传</title>
 <style>
+:root{
+  --brand:#2563eb;--brand2:#06b6d4;--bg:#f4f7fb;--card:#ffffff;
+  --text:#0f172a;--sub:#64748b;--line:#e2e8f0;--soft:#f8fafc;
+  --ok:#10b981;--warn:#f59e0b;--danger:#ef4444;--radius:18px;
+  --shadow:0 10px 30px rgba(15,23,42,.07);
+}
+@media (prefers-color-scheme:dark){
+  :root{--bg:#0b1220;--card:#121a2b;--text:#e8eefc;--sub:#93a4c1;
+        --line:#22304a;--soft:#0f1828;--shadow:0 10px 30px rgba(0,0,0,.35)}
+}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
-     background:#f0f4f8;color:#262626;padding:14px 12px 40px}
-h1{font-size:19px;margin:4px 0 14px;text-align:center;color:#1890ff}
-.tabs{display:flex;background:#fff;border-radius:10px;overflow:hidden;margin-bottom:14px;
-      box-shadow:0 1px 4px rgba(0,0,0,.06)}
-.tab{flex:1;text-align:center;padding:12px 0;font-size:14px;color:#8c8c8c;cursor:pointer;
-     transition:.2s}
-.tab.on{color:#1890ff;font-weight:600;background:#e6f7ff;border-bottom:2px solid #1890ff}
-.panel{display:none}
+html,body{margin:0;padding:0}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+  background:
+    radial-gradient(1100px 500px at 8% -8%,rgba(37,99,235,.16),transparent 60%),
+    radial-gradient(900px 500px at 100% 0%,rgba(6,182,212,.14),transparent 55%),
+    var(--bg);
+  color:var(--text);min-height:100vh;
+  padding:calc(16px + env(safe-area-inset-top)) 14px calc(28px + env(safe-area-inset-bottom));
+}
+.app{max-width:760px;margin:0 auto}
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:2px 4px 18px}
+.brand{display:flex;align-items:center;gap:12px;min-width:0}
+.logo{width:46px;height:46px;border-radius:15px;flex:0 0 auto;
+  background:linear-gradient(135deg,var(--brand),var(--brand2));color:#fff;
+  display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:800;
+  box-shadow:0 8px 20px rgba(37,99,235,.28)}
+.brand h1{font-size:18px;margin:0;letter-spacing:.2px}
+.brand p{margin:3px 0 0;font-size:11px;color:var(--sub)}
+.status{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--ok);
+  background:rgba(16,185,129,.1);border:1px solid rgba(16,185,129,.25);
+  padding:6px 10px;border-radius:999px;white-space:nowrap}
+.status i{width:7px;height:7px;border-radius:50%;background:var(--ok);display:block}
+.tabs{display:grid;grid-template-columns:repeat(2,1fr);gap:4px;background:var(--card);
+  border:1px solid var(--line);border-radius:16px;padding:5px;margin-bottom:14px;
+  box-shadow:var(--shadow);position:sticky;top:8px;z-index:20}
+.tab{text-align:center;padding:11px 2px;font-size:13px;color:var(--sub);cursor:pointer;
+  border-radius:12px;transition:.18s;user-select:none;white-space:nowrap}
+.tab.on{color:#fff;font-weight:700;
+  background:linear-gradient(135deg,var(--brand),var(--brand2));
+  box-shadow:0 6px 16px rgba(37,99,235,.25)}
+.panel{display:none;animation:fade .18s ease-out}
 .panel.on{display:block}
-.card{background:#fff;border-radius:10px;padding:14px;margin-bottom:12px;
-      box-shadow:0 1px 4px rgba(0,0,0,.06)}
-textarea{width:100%;height:130px;border:1px solid #e8e8e8;border-radius:8px;padding:10px;
-         font-size:15px;font-family:inherit;resize:vertical;outline:none}
-textarea:focus{border-color:#1890ff}
-button{width:100%;padding:13px;border:0;border-radius:8px;background:#1890ff;color:#fff;
-       font-size:15px;font-weight:600;margin-top:10px;cursor:pointer}
-button:active{background:#096dd9}
-button.gray{background:#f5f5f5;color:#595959}
-button:disabled{background:#d9d9d9;color:#fff}
-.filebox{border:2px dashed #d9d9d9;border-radius:10px;padding:26px 14px;text-align:center;
-         color:#8c8c8c;font-size:14px;position:relative}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+  padding:16px;margin-bottom:12px;box-shadow:var(--shadow)}
+.hero{padding:18px 16px 14px}
+.hero-title{font-size:17px;font-weight:750;letter-spacing:.2px}
+.hero-sub{font-size:12px;color:var(--sub);margin:4px 0 12px}
+textarea{width:100%;height:138px;border:1px solid var(--line);border-radius:14px;
+  padding:12px;font-size:15px;font-family:inherit;resize:vertical;outline:none;
+  background:var(--soft);color:var(--text)}
+textarea:focus,.search:focus{border-color:var(--brand);box-shadow:0 0 0 3px rgba(37,99,235,.12)}
+button{width:100%;min-height:46px;padding:12px;border:0;border-radius:14px;
+  background:linear-gradient(135deg,var(--brand),var(--brand2));color:#fff;
+  font-size:15px;font-weight:700;margin-top:10px;cursor:pointer;
+  box-shadow:0 8px 18px rgba(37,99,235,.22);transition:.15s}
+button:active{transform:scale(.985);box-shadow:0 4px 10px rgba(37,99,235,.18)}
+button.gray{background:var(--soft);color:var(--text);border:1px solid var(--line);box-shadow:none}
+button:disabled{opacity:.55;box-shadow:none}
+.filebox{border:1.5px dashed rgba(37,99,235,.45);border-radius:16px;padding:28px 16px;
+  text-align:center;color:var(--sub);font-size:13px;position:relative;
+  background:linear-gradient(180deg,rgba(37,99,235,.05),transparent)}
+.filebox .big{font-size:34px;margin-bottom:8px}
 .filebox input{position:absolute;inset:0;opacity:0;width:100%;height:100%;cursor:pointer}
 .item{display:flex;align-items:center;justify-content:space-between;padding:11px 0;
-      border-bottom:1px solid #f0f0f0;font-size:14px}
+  border-bottom:1px solid var(--line);font-size:14px}
 .item:last-child{border-bottom:0}
 .item .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-right:10px}
-.item .sz{color:#8c8c8c;font-size:12px;margin-right:10px;flex-shrink:0}
-.item a{color:#1890ff;text-decoration:none;font-size:13px;flex-shrink:0}
-.txtitem{background:#fafafa;border-radius:8px;padding:10px;margin-bottom:8px;font-size:14px;
-         word-break:break-all;white-space:pre-wrap}
-.txtitem .t{color:#bfbfbf;font-size:11px;margin-bottom:4px}
-.empty{text-align:center;color:#bfbfbf;font-size:13px;padding:20px 0}
-.bar{height:6px;background:#f0f0f0;border-radius:3px;overflow:hidden;margin-top:10px;display:none}
-.bar .in{height:100%;width:0;background:#1890ff;transition:width .2s}
-.toast{position:fixed;left:50%;bottom:34px;transform:translateX(-50%);background:rgba(0,0,0,.8);
-       color:#fff;padding:11px 20px;border-radius:8px;font-size:14px;opacity:0;
-       transition:.3s;pointer-events:none;z-index:99}
-.toast.on{opacity:1}
-.pin{margin-bottom:12px}
-.pin input{width:100%;padding:12px;border:1px solid #e8e8e8;border-radius:8px;font-size:16px;
-           text-align:center;letter-spacing:4px;outline:none}
-.search{width:100%;padding:11px 12px;border:1px solid #e8e8e8;border-radius:8px;font-size:14px;
-        outline:none;margin-bottom:10px;background:#fff}
-.chips{display:flex;gap:8px;overflow-x:auto;padding-bottom:8px;margin-bottom:8px}
-.chip{flex:0 0 auto;padding:7px 14px;border-radius:16px;background:#fff;color:#595959;
-      font-size:13px;box-shadow:0 1px 3px rgba(0,0,0,.06);cursor:pointer;white-space:nowrap}
-.chip.on{background:#1890ff;color:#fff}
+.item .sz{color:var(--sub);font-size:12px;margin-right:10px;flex-shrink:0}
+.item a{color:var(--brand);text-decoration:none;font-size:13px;flex-shrink:0}
+.txtitem{background:var(--soft);border:1px solid var(--line);border-radius:12px;
+  padding:11px 12px;margin-bottom:8px;font-size:14px;word-break:break-all;white-space:pre-wrap}
+.txtitem .t{color:var(--sub);font-size:11px;margin-bottom:5px}
+.empty{text-align:center;color:var(--sub);font-size:13px;padding:24px 0}
+.bar{height:8px;background:var(--soft);border-radius:999px;overflow:hidden;margin-top:12px;display:none}
+.bar .in{height:100%;width:0;border-radius:999px;
+  background:linear-gradient(90deg,var(--brand),var(--brand2));transition:width .2s}
+.toast{position:fixed;left:50%;bottom:34px;transform:translateX(-50%) translateY(8px);
+  background:rgba(15,23,42,.92);color:#fff;padding:11px 18px;border-radius:999px;
+  font-size:13px;opacity:0;transition:.25s;pointer-events:none;z-index:99;
+  max-width:86vw;text-align:center;backdrop-filter:blur(8px)}
+.toast.on{opacity:1;transform:translateX(-50%) translateY(0)}
+.pin{margin-bottom:12px;display:none}
+.pin-show{display:block}
+.pin .tip{font-size:12px;color:var(--sub);margin-bottom:8px;text-align:center}
+.pin input{width:100%;padding:13px;border:1px solid var(--line);border-radius:14px;
+  font-size:16px;text-align:center;letter-spacing:1px;outline:none;
+  background:var(--soft);color:var(--text)}
+.search{width:100%;padding:12px 14px;border:1px solid var(--line);border-radius:14px;
+  font-size:14px;outline:none;margin-bottom:10px;background:var(--soft);color:var(--text)}
+.chips{display:flex;gap:8px;overflow-x:auto;padding:2px 2px 10px;margin-bottom:2px;
+  scrollbar-width:none}
+.chips::-webkit-scrollbar{display:none}
+.chip{flex:0 0 auto;padding:8px 15px;border-radius:999px;background:var(--card);
+  border:1px solid var(--line);color:var(--sub);font-size:13px;cursor:pointer;
+  white-space:nowrap;transition:.15s}
+.chip.on{background:linear-gradient(135deg,var(--brand),var(--brand2));color:#fff;
+  border-color:transparent;box-shadow:0 6px 14px rgba(37,99,235,.2)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
-.fcard{background:#fff;border-radius:10px;padding:12px;box-shadow:0 1px 4px rgba(0,0,0,.06);
-       cursor:pointer}
-.fcard:active{background:#fafafa}
-.fcard .ic{font-size:26px;line-height:1;margin-bottom:8px}
-.fcard .fn{font-size:13px;line-height:1.35;word-break:break-all;display:-webkit-box;
-           -webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:35px}
-.fcard .meta{display:flex;justify-content:space-between;align-items:center;margin-top:8px;
-             font-size:11px;color:#bfbfbf}
-.fcard .dl{background:#e6f7ff;color:#1890ff;border-radius:6px;padding:4px 9px;font-size:12px;
-           text-decoration:none;flex-shrink:0}
-.ov{position:fixed;inset:0;background:rgba(0,0,0,.93);z-index:200;display:none;
-    flex-direction:column}
+.timeline{display:flex;flex-direction:column;gap:8px}
+.fcard{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:13px;
+  box-shadow:var(--shadow);cursor:pointer;transition:.15s}
+.fcard:active{transform:scale(.985)}
+.fcard .ic{width:42px;height:42px;border-radius:12px;background:rgba(37,99,235,.09);
+  display:flex;align-items:center;justify-content:center;font-size:22px;margin-bottom:10px}
+.fcard .fn{font-size:13px;line-height:1.4;word-break:break-all;display:-webkit-box;
+  -webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:36px;font-weight:600}
+.fcard .meta{display:flex;justify-content:space-between;align-items:center;margin-top:9px;
+  font-size:11px;color:var(--sub)}
+.fcard .dl{background:rgba(37,99,235,.1);color:var(--brand);border-radius:999px;
+  padding:5px 10px;font-size:12px;text-decoration:none;flex-shrink:0;font-weight:600}
+.ov{position:fixed;inset:0;background:rgba(3,7,18,.96);z-index:200;display:none;
+  flex-direction:column}
 .ov.on{display:flex}
-.ov .hd{display:flex;align-items:center;justify-content:space-between;padding:14px 16px;
-        color:#fff;font-size:14px;gap:10px}
+.ov .hd{display:flex;align-items:center;justify-content:space-between;padding:
+  calc(14px + env(safe-area-inset-top)) 16px 14px;color:#fff;font-size:14px;gap:10px}
 .ov .hd .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ov .hd .x{font-size:24px;line-height:1;padding:0 6px;cursor:pointer}
+.ov .hd .x{font-size:26px;line-height:1;padding:0 8px;cursor:pointer;opacity:.9}
 .ov .bd{flex:1;overflow:auto;display:flex;align-items:center;justify-content:center;padding:8px}
-.ov .bd img,.ov .bd video{max-width:100%;max-height:100%;object-fit:contain}
+.ov .bd img,.ov .bd video{max-width:100%;max-height:100%;object-fit:contain;border-radius:8px}
 .ov .bd audio{width:92%}
-.ov .bd pre{color:#e6e6e6;font-size:12px;line-height:1.6;white-space:pre-wrap;
-            word-break:break-all;margin:0;padding:12px;align-self:flex-start;width:100%}
-.ov .bd iframe{width:100%;height:100%;border:0;background:#fff}
-.ov .ft{padding:12px 16px 22px;display:flex;gap:10px;align-items:center}
-.ov .ft a{flex:1;text-align:center;padding:13px;border-radius:8px;background:#1890ff;color:#fff;
-          text-decoration:none;font-size:15px;font-weight:600}
-.ov .ft .info{flex:0 0 auto;color:#8c8c8c;font-size:12px}
+.ov .bd pre{color:#dbe6ff;font-size:12px;line-height:1.65;white-space:pre-wrap;
+  word-break:break-all;margin:0;padding:12px;align-self:flex-start;width:100%}
+.ov .bd iframe{width:100%;height:100%;border:0;background:#fff;border-radius:8px}
+.ov .ft{padding:12px 16px calc(20px + env(safe-area-inset-bottom));display:flex;gap:10px;
+  align-items:center}
+.ov .ft a{flex:1;text-align:center;padding:13px;border-radius:14px;
+  background:linear-gradient(135deg,var(--brand),var(--brand2));color:#fff;
+  text-decoration:none;font-size:15px;font-weight:700}
+.ov .ft .info{flex:0 0 auto;color:#93a4c1;font-size:12px}
+.hint{text-align:center;color:var(--sub);font-size:12px;padding:10px 0}
+.foot{text-align:center;color:var(--sub);font-size:11px;padding:18px 0 4px;opacity:.8}
+@media (max-width:380px){
+  .tabs{grid-template-columns:repeat(2,1fr)}
+  .tab{font-size:12px}
+  .brand p{display:none}
+}
 </style>
 </head>
 <body>
-<h1>📱 ⇄ 💻 传输助手</h1>
-
-<div id="pinbox" class="card pin" style="display:none">
-  <div style="font-size:13px;color:#8c8c8c;margin-bottom:8px;text-align:center">
-    请输入电脑上显示的访问码
+<div class="app">
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">合</div>
+    <div><h1>合枢 HS</h1><p>局域网直连 · 免登录 · 文件即传</p></div>
   </div>
-  <input id="pin" type="tel" inputmode="numeric" maxlength="8" placeholder="访问码">
-  <button onclick="savePin()">确认</button>
-</div>
+  <span class="status" id="connStatus"><i></i><b id="connText">连接中…</b></span>
+</header>
 
 <div class="tabs">
-  <div class="tab on" data-t="down">电脑文件</div>
-  <div class="tab" data-t="up">上传文件</div>
-  <div class="tab" data-t="text">发送文字</div>
-  <div class="tab" data-t="mic">麦克风</div>
+  <div class="tab on" data-t="down">💻 电脑发来</div>
+  <div class="tab" data-t="up">📤 手机上传</div>
 </div>
 
 <div class="panel on" id="p-down">
-  <input class="search" id="q" placeholder="搜索文件名…" oninput="renderFiles()">
+  <div class="card hero">
+    <div class="hero-title">电脑发来的内容</div>
+    <div class="hero-sub">文字与文件按时间合并显示，只包含电脑主动发给你的内容</div>
+    <input class="search" id="q" placeholder="搜索文字或文件名…" oninput="renderItems()">
+  </div>
   <div class="chips" id="chips">
     <div class="chip on" data-k="all">全部</div>
     <div class="chip" data-k="image">图片</div>
@@ -429,60 +506,61 @@ button:disabled{background:#d9d9d9;color:#fff}
     <div class="chip" data-k="audio">音频</div>
     <div class="chip" data-k="other">其他</div>
   </div>
-  <div class="grid" id="files"></div>
-  <div id="downmsg" style="text-align:center;color:#bfbfbf;font-size:13px;padding:16px 0">加载中...</div>
-  <button class="gray" onclick="loadFiles()">刷新列表</button>
+  <div class="timeline" id="timeline"></div>
+  <div id="downmsg" class="hint">加载中...</div>
+  <button class="gray" onclick="loadItems()">刷新</button>
 </div>
 
 <div class="panel" id="p-up">
   <div class="card">
+    <div class="hero-title">把文件发到电脑</div>
+    <div class="hero-sub">支持多选；上传进度会实时显示</div>
     <div class="filebox">
-      <div style="font-size:30px;margin-bottom:8px">📄</div>
+      <div class="big">📄</div>
       <div>点击选择文件（可多选）</div>
       <input type="file" id="file" multiple onchange="doUpload()">
     </div>
     <div class="bar" id="upbar"><div class="in" id="upin"></div></div>
-    <div id="upmsg" style="font-size:13px;color:#8c8c8c;margin-top:10px;text-align:center"></div>
+    <div id="upmsg" class="hint"></div>
   </div>
-</div>
-
-<div class="panel" id="p-text">
-  <div class="card">
-    <textarea id="txt" placeholder="在这里输入或粘贴文字，点下方按钮发送到电脑..."></textarea>
+  <div class="card hero">
+    <div class="hero-title">发送文字到电脑</div>
+    <div class="hero-sub">粘贴一段文字，电脑端会立即收到</div>
+    <textarea id="txt" placeholder="在这里输入或粘贴文字…"></textarea>
     <button onclick="sendText()">发送到电脑</button>
-    <button class="gray" onclick="loadTexts()">刷新电脑发来的文字</button>
-  </div>
-  <div class="card">
-    <div style="font-size:13px;color:#8c8c8c;margin-bottom:8px">文字记录</div>
-    <div id="texts"><div class="empty">暂无</div></div>
+    <div class="hint" style="padding:6px 0 0">
+      电脑发来的文字与文件会合并显示在「💻 电脑发来」页。
+    </div>
   </div>
 </div>
 
 <div class="panel" id="p-mic">
   <div class="card" id="micpair">
-    <div style="font-size:13px;color:#8c8c8c;margin-bottom:8px;text-align:center">
-      首次使用需与电脑配对：输入电脑上显示的 6 位访问码
-    </div>
+    <div class="hero-title" style="font-size:14px">连接手机麦克风</div>
+    <div class="hero-sub">输入电脑「设备协同」页显示的固定配对码</div>
     <input class="search" id="linkcode" type="tel" inputmode="numeric" maxlength="6"
-           placeholder="6 位访问码" style="text-align:center;letter-spacing:4px">
+           placeholder="6 位配对码" style="text-align:center;letter-spacing:4px">
     <button onclick="pairLink()">配对</button>
   </div>
   <div class="card" id="micpanel" style="display:none">
     <div style="text-align:center;padding:8px 0 2px">
       <div style="font-size:40px">🎤</div>
-      <div id="mictime" style="font-size:30px;font-weight:600;color:#1890ff;margin:6px 0">00:00</div>
-      <div id="micst" style="font-size:13px;color:#8c8c8c">未开始</div>
+      <div id="mictime" style="font-size:32px;font-weight:750;margin:8px 0">00:00</div>
+      <div id="micst" style="font-size:13px;color:var(--sub)">未开始</div>
       <div class="bar" id="micbar" style="display:block;margin-top:12px">
         <div class="in" id="micin" style="width:0%"></div>
       </div>
     </div>
     <button id="micbtn" onclick="toggleMic()">开始录音</button>
-    <div id="michint" style="font-size:12px;color:#bfbfbf;margin-top:10px;line-height:1.7;
+    <div id="michint" style="font-size:12px;color:var(--sub);margin-top:10px;line-height:1.7;
          text-align:left">
       声音只做实时传输，不会保存成文件。<br>
       若在电脑端选择了输出设备（如 VB-Cable 虚拟声卡），其它软件就能把手机当麦克风。
     </div>
   </div>
+</div>
+
+<footer class="foot">合枢 HS · 局域网直连 · 数据不经过云端</footer>
 </div>
 
 <div class="ov" id="ov">
@@ -501,12 +579,45 @@ function toast(m){
   var t=document.getElementById('toast'); t.textContent=m; t.classList.add('on');
   clearTimeout(window._tt); window._tt=setTimeout(function(){t.classList.remove('on')},1900);
 }
+function setConn(ok, text){
+  var s=document.getElementById('connStatus'), t=document.getElementById('connText');
+  if(!s || !t) return;
+  t.textContent=text || (ok?'已连接电脑':'未连接');
+  s.style.color=ok?'var(--ok)':'var(--warn)';
+  s.style.background=ok?'rgba(16,185,129,.1)':'rgba(245,158,11,.12)';
+  s.style.borderColor=ok?'rgba(16,185,129,.25)':'rgba(245,158,11,.3)';
+  var dot=s.querySelector('i');
+  if(dot) dot.style.background=ok?'var(--ok)':'var(--warn)';
+}
+function setPinCookie(value){
+  if(!value){ return; }
+  document.cookie = 'cm_pin=' + encodeURIComponent(value) + '; path=/; SameSite=Strict';
+}
 function savePin(){
   PIN=document.getElementById('pin').value.trim();
   localStorage.setItem('cm_pin',PIN);
+  setPinCookie(PIN);
   location.reload();
 }
-function q(url){ return PIN ? (url + (url.indexOf('?')>=0?'&':'?') + 'pin=' + encodeURIComponent(PIN)) : url; }
+// PIN 只放在 SameSite=Strict 的 Cookie 里，不再拼进 URL（避免历史/Referer 泄露）
+function q(url){ return url; }
+if(PIN){ setPinCookie(PIN); }
+// 跨网络二维码：#hs?pin=xxxx 自动填入访问码，并从地址栏移除包含凭据的片段
+(function(){
+  var h=location.hash||'';
+  var i=h.indexOf('hs?');
+  if(i<0){ return; }
+  try{
+    var p=new URLSearchParams(h.slice(i+3));
+    var pin=p.get('pin');
+    if(pin){
+      PIN=pin;
+      localStorage.setItem('cm_pin',pin);
+      setPinCookie(pin);
+    }
+  }catch(e){}
+  try{ history.replaceState(null,'',location.pathname+location.search); }catch(e){}
+})();
 
 document.querySelectorAll('.tab').forEach(function(el){
   el.onclick=function(){
@@ -514,8 +625,7 @@ document.querySelectorAll('.tab').forEach(function(el){
     document.querySelectorAll('.panel').forEach(function(x){x.classList.remove('on')});
     el.classList.add('on');
     document.getElementById('p-'+el.dataset.t).classList.add('on');
-    if(el.dataset.t==='down') loadFiles();
-    if(el.dataset.t==='text') loadTexts();
+    if(el.dataset.t==='down') loadItems();
     if(el.dataset.t==='mic') refreshMicUi();
   };
 });
@@ -565,42 +675,64 @@ function sendText(){
   }).catch(function(){ toast('发送失败'); });
 }
 
-function loadTexts(){
-  fetch(q('/api/texts')).then(function(r){
-    if(r.status===401){ showPin(); return null; }
-    return r.json();
-  }).then(function(d){
-    if(!d) return;
-    var box=document.getElementById('texts');
-    if(!d.items || !d.items.length){ box.innerHTML='<div class="empty">暂无</div>'; return; }
-    box.innerHTML=d.items.map(function(it){
-      var who = it.from==='pc' ? '💻 电脑' : '📱 手机';
-      return '<div class="txtitem"><div class="t">'+who+' · '+it.time+'</div>'+
-             esc(it.text)+'</div>';
-    }).join('');
-  }).catch(function(){});
-}
+/* ==================== 电脑发来的内容（文字 + 文件合并） ==================== */
 
-/* ==================== 文件网格 / 筛选 / 预览 ==================== */
-
-var FILES=[], KIND='all';
+var ITEMS=[], KIND='all';
 
 function iconOf(t){
   var m={image:'🖼️',video:'🎬',audio:'🎵',text:'📄',pdf:'📕'};
   return m[t]||'📦';
 }
+function fileType(name){
+  var ext=(String(name||'').split('.').pop()||'').toLowerCase();
+  if(['jpg','jpeg','png','gif','webp','bmp','heic','svg'].indexOf(ext)>=0) return 'image';
+  if(['mp4','mov','mkv','webm','avi','m4v'].indexOf(ext)>=0) return 'video';
+  if(['mp3','wav','m4a','aac','flac','ogg','opus'].indexOf(ext)>=0) return 'audio';
+  if(ext==='pdf') return 'pdf';
+  if(['txt','md','log','json','csv','xml','html','htm','js','css','py','java','c','cpp','h']
+      .indexOf(ext)>=0) return 'text';
+  return 'other';
+}
 function kindOf(t){ return (t==='text'||t==='pdf') ? 'doc' : t; }
+function itemFiles(it){
+  if(!it) return [];
+  if(it.kind==='file') return [it];
+  return it.files||[];
+}
+/* 同一个 group 的文字与文件折叠成一条，和 App / PC 会话保持一致 */
+function foldGroups(items){
+  var out=[], map={};
+  items.forEach(function(it){
+    var g=it.group||'';
+    if(!g){ out.push(it); return; }
+    var agg=map[g];
+    if(!agg){
+      agg={kind:'mixed',group:g,text:'',files:[],time:it.time||''};
+      map[g]=agg; out.push(agg);
+    }
+    if(it.kind==='text'){
+      if(it.text) agg.text=it.text;
+      if(!agg.time) agg.time=it.time;
+    } else {
+      agg.files.push(it);
+      if(!agg.time) agg.time=it.time;
+    }
+  });
+  return out;
+}
 
-function loadFiles(){
-  fetch(q('/api/files')).then(function(r){
-    if(r.status===401){ showPin(); return null; }
+function loadItems(){
+  fetch(q('/api/messages')).then(function(r){
+    if(r.status===401){ setConn(false,'需要访问码'); showPin(); return null; }
+    setConn(true,'已连接电脑');
     return r.json();
   }).then(function(d){
     if(!d) return;
-    FILES=d.items||[];
-    renderFiles();
+    // 服务端按时间正序返回；手机页面最新在上
+    ITEMS=foldGroups((d.items||[]).slice().reverse());
+    renderItems();
   }).catch(function(){
-    document.getElementById('files').innerHTML='';
+    document.getElementById('timeline').innerHTML='';
     document.getElementById('downmsg').textContent='加载失败，请点下方刷新';
   });
 }
@@ -610,57 +742,81 @@ document.querySelectorAll('#chips .chip').forEach(function(c){
     document.querySelectorAll('#chips .chip').forEach(function(x){x.classList.remove('on')});
     c.classList.add('on');
     KIND=c.dataset.k;
-    renderFiles();
+    renderItems();
   };
 });
 
-function renderFiles(){
-  var box=document.getElementById('files');
+function matchKind(it,k){
+  if(k==='all') return true;
+  if(k==='doc' && (it.kind==='text' || it.text)) return true;
+  return itemFiles(it).some(function(f){ return kindOf(fileType(f.name))===k; });
+}
+function matchKey(it,key){
+  if(!key) return true;
+  if(it.text && it.text.toLowerCase().indexOf(key)>=0) return true;
+  return itemFiles(it).some(function(f){
+    return String(f.name||'').toLowerCase().indexOf(key)>=0;
+  });
+}
+
+function renderItems(){
+  var box=document.getElementById('timeline');
   var msg=document.getElementById('downmsg');
   var key=(document.getElementById('q').value||'').trim().toLowerCase();
-  var list=FILES.filter(function(it){
-    if(KIND!=='all' && kindOf(it.type)!==KIND) return false;
-    if(key && String(it.name).toLowerCase().indexOf(key)<0) return false;
-    return true;
+  var list=ITEMS.filter(function(it){
+    return matchKind(it,KIND) && matchKey(it,key);
   });
   if(!list.length){
     box.innerHTML='';
-    msg.textContent = FILES.length ? '没有匹配的文件' : '电脑共享目录里没有文件';
+    msg.textContent = ITEMS.length ? '没有匹配的内容' : '电脑还没有给你发过内容';
     return;
   }
-  msg.textContent='共 '+list.length+' 个文件，点卡片可预览';
+  msg.textContent='共 '+list.length+' 条内容，点文件可预览';
   box.innerHTML=list.map(function(it){
-    var i=FILES.indexOf(it);
-    return '<div class="fcard" onclick="openOv('+i+')">'+
-      '<div class="ic">'+iconOf(it.type)+'</div>'+
-      '<div class="fn">'+esc(it.name)+'</div>'+
-      '<div class="meta"><span>'+it.size_text+'</span>'+
-      '<a class="dl" href="'+q('/download/'+encodeURIComponent(it.name))+'" '+
-      'download onclick="event.stopPropagation()">下载</a></div></div>';
+    var i=ITEMS.indexOf(it), html='';
+    if(it.text){
+      html+='<div class="txtitem"><div class="t">💻 电脑 · '+
+        esc(it.time||'')+'</div>'+esc(it.text)+'</div>';
+    }
+    itemFiles(it).forEach(function(f,fi){
+      var t=fileType(f.name);
+      html+='<div class="fcard" onclick="openOv('+i+','+fi+')">'+
+        '<div style="display:flex;align-items:center;gap:10px">'+
+        '<div class="ic" style="margin:0;width:38px;height:38px;font-size:20px">'+
+        iconOf(t)+'</div>'+
+        '<div style="min-width:0;flex:1"><div class="fn">'+esc(f.name)+'</div>'+
+        '<div class="meta"><span>'+esc(f.size_text||'')+
+        ((f.time)?' · '+esc(f.time):'')+'</span></div></div>'+
+        '<a class="dl" href="'+q('/download/'+encodeURIComponent(f.name))+
+        '" download onclick="event.stopPropagation()">下载</a></div></div>';
+    });
+    return html;
   }).join('');
 }
 
-function openOv(i){
-  var it=FILES[i]; if(!it) return;
-  var enc=encodeURIComponent(it.name);
+function openOv(i, fi){
+  var it=ITEMS[i]; if(!it) return;
+  var fs=itemFiles(it); var f=fs[fi||0]; if(!f) return;
+  var t=fileType(f.name);
+  var enc=encodeURIComponent(f.name);
   var inlineUrl=q('/download/'+enc+'?inline=1');
   var dlUrl=q('/download/'+enc);
   var body=document.getElementById('ovbody');
   var foot=document.getElementById('ovfoot');
-  document.getElementById('ovname').textContent=it.name;
+  document.getElementById('ovname').textContent=f.name;
   body.innerHTML='';
   foot.innerHTML='';
 
-  if(it.type==='image'){
+  if(t==='image'){
     body.innerHTML='<img src="'+inlineUrl+'" alt="预览">';
-  } else if(it.type==='video'){
+  } else if(t==='video'){
     body.innerHTML='<video src="'+inlineUrl+'" controls playsinline '+
                    'preload="metadata" style="max-width:100%;max-height:100%"></video>';
-  } else if(it.type==='audio'){
+  } else if(t==='audio'){
     body.innerHTML='<audio src="'+inlineUrl+'" controls preload="metadata"></audio>';
-  } else if(it.type==='pdf'){
+  } else if(t==='pdf'){
     body.innerHTML='<iframe src="'+inlineUrl+'"></iframe>';
-  } else if(it.type==='text'){
+  } else if(t==='text'){
     body.innerHTML='<pre>加载中…</pre>';
     fetch(q('/api/preview?name='+enc)).then(function(r){return r.json();})
     .then(function(d){
@@ -673,11 +829,11 @@ function openOv(i){
     }).catch(function(){ body.innerHTML='<pre>加载失败</pre>'; });
   } else {
     body.innerHTML='<div style="color:#8c8c8c;font-size:14px;text-align:center">'+
-      '<div style="font-size:44px;margin-bottom:12px">'+iconOf(it.type)+'</div>'+
+      '<div style="font-size:44px;margin-bottom:12px">'+iconOf(t)+'</div>'+
       '该类型不支持在线预览<br>可下载到手机后查看</div>';
   }
 
-  foot.innerHTML='<span class="info">'+it.size_text+'</span>'+
+  foot.innerHTML='<span class="info">'+esc(f.size_text||'')+'</span>'+
     '<a href="'+dlUrl+'" download>下载到手机</a>';
   document.getElementById('ov').classList.add('on');
 }
@@ -740,9 +896,9 @@ function startMic(){
     var node = ctx.createScriptProcessor(4096,1,1);
     MIC.node = node;
 
-    var wsUrl=(location.protocol==='https:'?'wss://':'ws://')+location.host+
-              '/ws?token='+encodeURIComponent(TOKEN);
-    var ws=new WebSocket(wsUrl);
+    var wsUrl=(location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws';
+    // token 放在 Sec-WebSocket-Protocol 里，避免进入 URL / 历史记录 / 代理日志
+    var ws=new WebSocket(wsUrl, TOKEN ? ['cmlink', TOKEN] : ['cmlink']);
     MIC.ws=ws;
 
     ws.onopen=function(){
@@ -818,13 +974,28 @@ function esc(s){
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
                   .replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
-function showPin(){ document.getElementById('pinbox').style.display='block'; }
+function showPin(){
+  var box=document.getElementById('pinbox');
+  if(!box){
+    box=document.createElement('div');
+    box.id='pinbox'; box.className='card pin';
+    box.innerHTML='<div class="tip">跨网络访问需要访问码（同一 Wi-Fi 不需要）</div>'+
+      '<input id="pin" type="text" maxlength="64" placeholder="输入访问码">'+
+      '<button onclick="savePin()">确认并继续</button>';
+    var app=document.querySelector('.app'), tabs=document.querySelector('.tabs');
+    if(app && tabs){ app.insertBefore(box, tabs); } else if(app){ app.appendChild(box); }
+  }
+  box.style.display='block';
+}
 
 if(window.__NEED_PIN__){ showPin(); }
-loadFiles();
+loadItems();
 refreshMicUi();
 setInterval(function(){
-  if(document.getElementById('p-text').classList.contains('on')) loadTexts();
+  // 只在停留在「电脑发来」且接近顶部时刷新，避免用户翻看旧内容时被新消息顶走
+  if(document.getElementById('p-down').classList.contains('on') && window.scrollY < 80){
+    loadItems();
+  }
 },5000);
 </script>
 </body>
@@ -837,18 +1008,19 @@ setInterval(function(){
 class TransferEngine:
     """局域网文件与文字传输服务"""
 
-    def __init__(self, save_dir=None, port=DEFAULT_PORT, pin="",
+    def __init__(self, save_dir=None, port=DEFAULT_PORT, pin=None,
                  progress_callback=None, event_callback=None):
         """
         save_dir       : 接收文件的保存目录
         port           : 监听端口，0 表示自动选择空闲端口
-        pin            : 访问码，空字符串表示不需要
+        pin            : 访问码；None=读取默认值，留空表示同一局域网仍免码，
+                         只有跨网络访问时才要求输入
         progress_callback : 进度回调 (percent, message)
         event_callback : 事件回调，收到文件/文字时触发，用于桌面端刷新
         """
         self.save_dir = save_dir or self._load_saved_dir() or self._default_save_dir()
         self.port = port
-        self.pin = (pin or "").strip()
+        self.pin = hs_netguard.get_pin() if pin is None else str(pin or "").strip()
         self.progress_callback = progress_callback
         self.event_callback = event_callback
 
@@ -861,16 +1033,85 @@ class TransferEngine:
         self.received_texts = []     # [{"text","time"}]
         self.outgoing_texts = []     # 桌面端发给手机的文字
         self.sent_files = []         # 桌面端主动发给手机的文件记录
-        self.allow_wan = False       # 是否允许公网来源访问（需配合访问码）
+        self.allow_wan = False       # 是否允许公网来源访问（仍需 Host/签名校验）
+        self.wan_hosts = set()       # 对外公布过的公网地址（Host/Origin 白名单）
         self.link = None             # 由 LinkService 注入（配对 + WebSocket）
+        self.allow_legacy = hs_netguard.allow_legacy()
+
+        # 上传总配额：可配置，跨请求累计；中断的分片由 GC 清理
+        self.upload_quota_bytes = hs_netguard.upload_quota_bytes()
+        self.used_upload_bytes = 0
+        self._resume_reserved = {}     # sid -> 已预留配额
+        self._conn_lock = threading.Lock()
+        self._active_connections = 0
+        self._gc_thread = None
+        self._gc_running = False
+
+        # 会话历史：写穿透 SQLite；读失败不影响收发
+        self.history = None
+        try:
+            self.history = HistoryStore()
+            self._restore_history()
+            self.history.prune(180)   # 会话历史保留 180 天，避免无限增长
+        except Exception:
+            self.history = None
+
+    def _restore_history(self):
+        """把上次会话恢复到内存列表，重启后聊天记录不丢。"""
+        if self.history is None:
+            return
+        for m in self.history.recent(300):
+            kind = m.get("kind")
+            direction = m.get("dir")
+            ts = m.get("ts") or 0
+            when = m.get("time") or ""
+            if kind == "text":
+                item = {"text": m.get("text", ""), "time": when, "ts": ts,
+                        "group": m.get("group", ""),
+                        "to_device": m.get("to_device", "")}
+                if direction == "phone->pc":
+                    item["device"] = m.get("device") or "手机"
+                    self.received_texts.append(item)
+                elif direction == "pc->phone":
+                    item["from"] = "pc"
+                    self.outgoing_texts.append(item)
+            elif kind == "file":
+                item = {"name": m.get("name", ""),
+                        "size": int(m.get("size") or 0),
+                        "path": m.get("path", ""), "time": when, "ts": ts,
+                        "group": m.get("group", ""),
+                        "to_device": m.get("to_device", "")}
+                if direction == "phone->pc":
+                    item["device"] = m.get("device") or "手机"
+                    self.received_files.append(item)
+                elif direction == "pc->phone":
+                    self.sent_files.append(item)
+        self.received_texts = self.received_texts[-200:]
+        self.outgoing_texts = self.outgoing_texts[-200:]
+        self.received_files = self.received_files[-300:]
+        self.sent_files = self.sent_files[-300:]
+
+    def record_received_text(self, item):
+        """手机发来的文字：落内存 + 写历史；供 HTTP 与 WebSocket 共用。"""
+        with self._lock:
+            self.received_texts.append(item)
+            if len(self.received_texts) > 200:
+                self.received_texts = self.received_texts[-200:]
+        if self.history is not None:
+            try:
+                self.history.add("text", "phone->pc", item.get("device", ""),
+                                 text=item.get("text", ""), when=item.get("ts"),
+                                 group=item.get("group", ""))
+            except Exception:
+                pass
 
     # ---------- 基础 ----------
 
     @staticmethod
     def _default_save_dir():
-        """默认保存到 用户目录\\Downloads\\C盘清理大师接收"""
+        """默认保存到 用户目录\\Downloads\\合枢HS接收"""
         base = os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")),
-                            "Downloads", "C盘清理大师接收")
+                            "Downloads", "合枢HS接收")
         try:
             os.makedirs(base, exist_ok=True)
         except Exception:
@@ -933,6 +1174,83 @@ class TransferEngine:
         self._save_saved_dir()
         return True, path
 
+    # ---------- v2 安全配置 API ----------
+
+    def set_upload_quota(self, total_bytes):
+        """设置总上传配额（字节），返回 (ok, 值)"""
+        try:
+            value = int(total_bytes)
+        except Exception:
+            return False, "配额必须是整数"
+        if value <= 0:
+            return False, "配额必须为正数"
+        self.upload_quota_bytes = value
+        hs_netguard.set_upload_quota_bytes(value)
+        return True, value
+
+    def reserve_upload(self, size):
+        """占用上传配额；返回 (ok, 剩余字节)"""
+        size = int(size or 0)
+        with self._conn_lock:
+            if self.used_upload_bytes + size > self.upload_quota_bytes:
+                return False, max(0, self.upload_quota_bytes - self.used_upload_bytes)
+            self.used_upload_bytes += size
+            return True, self.upload_quota_bytes - self.used_upload_bytes
+
+    def release_upload(self, size):
+        with self._conn_lock:
+            self.used_upload_bytes = max(0, self.used_upload_bytes - int(size or 0))
+
+    def gc_partials(self, max_age=None):
+        """立即清理过期的 .hs-partial 分片/元数据"""
+        import hs_resume
+        store = hs_resume.ResumeStore(self.save_dir)
+        store.gc(max_age if max_age is not None else hs_resume.GC_AGE)
+        for sid in list(self._resume_reserved):
+            if not store.exists(sid):
+                self.release_upload(self._resume_reserved.pop(sid, 0))
+        return True
+
+    def _gc_loop(self):
+        while self._gc_running:
+            time.sleep(GC_INTERVAL)
+            if not self._gc_running:
+                break
+            self.gc_partials()
+
+    def acquire_connection(self):
+        """全局连接上限：超过即拒绝，防止连接耗尽"""
+        with self._conn_lock:
+            if self._active_connections >= MAX_CONNECTIONS:
+                return False
+            self._active_connections += 1
+            return True
+
+    def release_connection(self):
+        with self._conn_lock:
+            self._active_connections = max(0, self._active_connections - 1)
+
+    def host_ok(self, headers):
+        """GET / WS 握手统一 Host/Origin 校验（跨网 allow_wan 也必须通过）"""
+        extra = set(local_host_aliases())
+        # 明确对外公布过的地址（公网 IP / PC 热点地址）始终放行；
+        # 公网来源仍由 _client_ok 的 allow_wan + PIN 把关。
+        extra.update(getattr(self, "wan_hosts", set()))
+        # 绝不能把请求自带的 Host 加入白名单：否则 DNS rebinding 可绕过校验
+        if not hs_netguard.host_ok(headers.get("Host") if headers else "",
+                                   extra=extra):
+            return False
+        return hs_netguard.origin_ok(headers or {}, extra=extra)
+
+    def add_wan_host(self, host):
+        """登记对外公布的公网地址，供跨网络请求的 Host/Origin 校验使用。"""
+        h = hs_netguard.strip_host(host)
+        if not h or len(h) > 255 or "/" in h or "\\" in h or " " in h:
+            return
+        self.wan_hosts.add(h)
+        if len(self.wan_hosts) > 16:
+            self.wan_hosts = set(sorted(self.wan_hosts)[-16:])
+
     # ---------- 服务控制 ----------
 
     def get_url(self):
@@ -965,18 +1283,25 @@ class TransferEngine:
             candidates = [0] + list(range(DEFAULT_PORT, DEFAULT_PORT + 20))
 
         last_err = ""
+        bind6 = "::"
+        bind4 = hs_netguard.bind_address(self.pin)
+        # 局域网访问不需要访问码；公网访问由 _client_ok 的 allow_wan + PIN 把关。
+        servers = ((DualStackHTTPServer, bind6), (ThreadingHTTPServer, bind4))
         for try_port in candidates:
             if try_port and port_in_use(try_port):
                 last_err = f"端口 {try_port} 已被占用"
                 continue
-            try:
-                httpd = ThreadingHTTPServer(("0.0.0.0", try_port), Handler)
-                httpd.daemon_threads = True
-                self._server = httpd
+            for server_cls, host in servers:
+                try:
+                    httpd = server_cls((host, try_port), Handler)
+                    httpd.daemon_threads = True
+                    self._server = httpd
+                    break
+                except OSError as e:
+                    last_err = str(e)
+                    continue
+            if self._server is not None:
                 break
-            except OSError as e:
-                last_err = str(e)
-                continue
 
         if self._server is None:
             return False, f"端口被占用，启动失败：{last_err}"
@@ -984,9 +1309,13 @@ class TransferEngine:
         self._running = True
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
+        self._gc_running = True
+        self._gc_thread = threading.Thread(target=self._gc_loop,
+                                           name="hs-upload-gc", daemon=True)
+        self._gc_thread.start()
 
         url = self.get_url()
-        pin_hint = f"，访问码 {self.pin}" if self.pin else ""
+        pin_hint = ("，跨网络访问码 %s" % self.pin) if self.allow_wan and self.pin else ""
         return True, f"服务已启动：{url}{pin_hint}"
 
     def _serve(self):
@@ -1011,6 +1340,8 @@ class TransferEngine:
             pass
         self._server = None
         self._running = False
+        self._gc_running = False
+        self._gc_thread = None
         return True, "服务已停止"
 
     def is_running(self):
@@ -1018,70 +1349,136 @@ class TransferEngine:
 
     # ---------- 文字 ----------
 
-    def add_outgoing_text(self, text):
-        """桌面端发文字给手机"""
+    def add_outgoing_text(self, text, group="", to_device="", to_token=None):
+        """桌面端发文字给手机；to_device 为空表示历史兼容的广播。"""
         text = (text or "").strip()
         if not text:
             return False, "文字不能为空"
         if len(text.encode("utf-8")) > MAX_TEXT_LEN:
             return False, "文字过长"
+        now = time.time()
         self.outgoing_texts.append({
             "text": text,
             "time": datetime.now().strftime("%m-%d %H:%M:%S"),
-            "ts": time.time(),
+            "ts": now,
             "from": "pc",
+            "group": group or "",
+            "to_device": to_device or "",
         })
         if len(self.outgoing_texts) > 200:
             self.outgoing_texts = self.outgoing_texts[-200:]
-        # 实时推给已连接的手机（App 立刻能看到，不必等轮询）
+        if self.history is not None:
+            try:
+                self.history.add("text", "pc->phone", "电脑", text=text,
+                                 when=now, group=group or "",
+                                 to_device=to_device or "")
+            except Exception:
+                pass
+        # 实时推给目标手机（App 立刻能看到，不必等轮询）
         link = self.link
         if link is not None:
             try:
-                link.push_text(text)
+                link.push_text(text, to_token=to_token or None,
+                               group=group or "", device="电脑",
+                               to_device=to_device or "")
             except Exception:
                 pass
         return True, "已发送"
 
-    def record_sent_file(self, name, size, path=""):
+    def record_sent_file(self, name, size, path="", group="", to_device=""):
         """电脑主动发给手机的文件：只做记录，文件本身已在共享目录"""
+        now = time.time()
         self.sent_files.append({
             "name": name,
             "size": int(size or 0),
             "path": path,
             "time": datetime.now().strftime("%m-%d %H:%M:%S"),
-            "ts": time.time(),
+            "ts": now,
+            "group": group or "",
+            "to_device": to_device or "",
         })
         if len(self.sent_files) > 300:
             self.sent_files = self.sent_files[-300:]
+        if self.history is not None:
+            try:
+                self.history.add("file", "pc->phone", "电脑", name=name,
+                                 size=int(size or 0), path=path, when=now,
+                                 group=group or "", to_device=to_device or "")
+            except Exception:
+                pass
 
-    def get_messages(self, limit=200):
+    def get_messages(self, limit=200, for_device=None):
         """
         统一的会话流：文字和文件按时间合并在一条时间线上。
         dir: "pc->phone" 表示自己发出的，"phone->pc" 表示手机发来的。
+        for_device 非空时只返回这台手机与电脑的交互（不包含其它手机的公共频道）。
         """
         msgs = []
+
+        def message_id(kind, direction, ts, device, text, name):
+            raw = "%s|%s|%.3f|%s|%s|%s" % (
+                kind, direction, float(ts or 0), device or "",
+                text or "", name or "")
+            return hashlib.sha1(raw.encode("utf-8", "ignore")).hexdigest()[:16]
+
+        def keep(direction, device, to_device):
+            if not for_device:
+                return True
+            if direction == "phone->pc":
+                return (device or "") == for_device
+            # 电脑发出的：目标为空视为旧版广播，保持可见；定向消息只给目标手机
+            return (not to_device) or (to_device == for_device)
+
         for t in self.received_texts:
+            device = t.get("device") or "手机"
+            if not keep("phone->pc", device, ""):
+                continue
+            ts = t.get("ts", 0)
             msgs.append({"kind": "text", "dir": "phone->pc",
-                         "device": t.get("device") or "手机",
+                         "device": device,
                          "text": t.get("text", ""), "time": t.get("time", ""),
-                         "ts": t.get("ts", 0)})
+                         "ts": ts, "group": t.get("group", ""),
+                         "to_device": t.get("to_device", ""),
+                         "id": message_id("text", "phone->pc", ts, device,
+                                          t.get("text", ""), "")})
         for t in self.outgoing_texts:
+            to_device = t.get("to_device", "")
+            if not keep("pc->phone", "电脑", to_device):
+                continue
+            ts = t.get("ts", 0)
             msgs.append({"kind": "text", "dir": "pc->phone", "device": "电脑",
                          "text": t.get("text", ""), "time": t.get("time", ""),
-                         "ts": t.get("ts", 0)})
+                         "ts": ts, "group": t.get("group", ""),
+                         "to_device": to_device,
+                         "id": message_id("text", "pc->phone", ts, "电脑",
+                                          t.get("text", ""), "")})
         for f in self.received_files:
+            device = f.get("device") or "手机"
+            if not keep("phone->pc", device, ""):
+                continue
+            ts = f.get("ts", 0)
             msgs.append({"kind": "file", "dir": "phone->pc",
-                         "device": f.get("device") or "手机",
+                         "device": device,
                          "name": f.get("name", ""), "size": f.get("size", 0),
                          "size_text": self._human_size(f.get("size", 0)),
                          "path": f.get("path", ""), "time": f.get("time", ""),
-                         "ts": f.get("ts", 0)})
+                         "ts": ts, "group": f.get("group", ""),
+                         "to_device": f.get("to_device", ""),
+                         "id": message_id("file", "phone->pc", ts, device,
+                                          "", f.get("name", ""))})
         for f in self.sent_files:
+            to_device = f.get("to_device", "")
+            if not keep("pc->phone", "电脑", to_device):
+                continue
+            ts = f.get("ts", 0)
             msgs.append({"kind": "file", "dir": "pc->phone", "device": "电脑",
                          "name": f.get("name", ""), "size": f.get("size", 0),
                          "size_text": self._human_size(f.get("size", 0)),
                          "path": f.get("path", ""), "time": f.get("time", ""),
-                         "ts": f.get("ts", 0)})
+                         "ts": ts, "group": f.get("group", ""),
+                         "to_device": to_device,
+                         "id": message_id("file", "pc->phone", ts, "电脑",
+                                          "", f.get("name", ""))})
         msgs.sort(key=lambda x: x.get("ts") or 0)
         return msgs[-limit:]
 
@@ -1096,6 +1493,96 @@ class TransferEngine:
                 return ("%.0f %s" % (n, unit)) if unit == "B" else ("%.1f %s" % (n, unit))
             n /= 1024.0
         return "%.1f TB" % n
+
+    def clear_messages(self):
+        """清空当前会话记录（不删除共享目录里的文件本体）。"""
+        with self._lock:
+            self.received_texts = []
+            self.outgoing_texts = []
+            self.received_files = []
+            self.sent_files = []
+        if self.history is not None:
+            try:
+                self.history.clear()
+            except Exception:
+                pass
+        self._notify()
+        return True
+
+    def delete_message(self, msg):
+        """删除一条会话消息；同 group 的文字+附件会一起删除。返回是否删除。"""
+        if not isinstance(msg, dict):
+            return False
+        group = str(msg.get("group") or "")
+        kind = str(msg.get("kind") or "")
+        direction = str(msg.get("dir") or "")
+        try:
+            ts = float(msg.get("ts") or 0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        text = msg.get("text", "")
+        name = msg.get("name", "")
+        files = msg.get("files") or []
+        removed = False
+        with self._lock:
+            if group:
+                self.received_texts = [x for x in self.received_texts
+                                       if x.get("group") != group]
+                self.outgoing_texts = [x for x in self.outgoing_texts
+                                       if x.get("group") != group]
+                self.received_files = [x for x in self.received_files
+                                       if x.get("group") != group]
+                self.sent_files = [x for x in self.sent_files
+                                   if x.get("group") != group]
+                removed = True
+            else:
+                def same(item, field=""):
+                    try:
+                        if abs(float(item.get("ts") or 0) - ts) >= 0.01:
+                            return False
+                    except (TypeError, ValueError):
+                        return False
+                    if field == "text":
+                        return (item.get("text") or "") == (text or "")
+                    if field == "name":
+                        return (item.get("name") or "") == (name or "")
+                    return True
+
+                if kind == "text":
+                    target = (self.received_texts if direction == "phone->pc"
+                              else self.outgoing_texts)
+                    kept = [x for x in target if not same(x, "text")]
+                    if len(kept) != len(target):
+                        removed = True
+                        if direction == "phone->pc":
+                            self.received_texts = kept
+                        else:
+                            self.outgoing_texts = kept
+                elif kind == "file":
+                    target = (self.received_files if direction == "phone->pc"
+                              else self.sent_files)
+                    kept = [x for x in target if not same(x, "name")]
+                    if len(kept) != len(target):
+                        removed = True
+                        if direction == "phone->pc":
+                            self.received_files = kept
+                        else:
+                            self.sent_files = kept
+                elif kind == "mixed":
+                    # 组合消息正常情况下都带 group，由上面的整组删除处理
+                    removed = False
+        if self.history is not None:
+            try:
+                if group:
+                    self.history.delete(group=group)
+                elif kind in ("text", "file"):
+                    self.history.delete(ts=ts, kind=kind, direction=direction,
+                                        name=name if kind == "file" else "")
+            except Exception:
+                pass
+        if removed:
+            self._notify()
+        return removed
 
     def get_all_texts(self, limit=50):
         """合并手机发来与电脑发出的文字，按时间倒序"""
@@ -1131,6 +1618,46 @@ class TransferEngine:
         items.sort(key=lambda x: x["mtime"], reverse=True)
         return items
 
+    def list_sent_files(self):
+        """
+        电脑主动发给手机的文件（浏览器扫码页只允许看这些，不暴露整个接收目录）。
+        以共享目录里的实际文件为准，同名只保留最新一条。
+        """
+        seen = {}
+        for f in self.sent_files:
+            name = os.path.basename(str(f.get("name") or ""))
+            if not name:
+                continue
+            full = hs_netguard.safe_resolve_under(self.save_dir, safe_filename(name))
+            if not full:
+                continue
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            old = seen.get(name)
+            if old is None or st.st_mtime >= old["mtime"]:
+                seen[name] = {"name": name, "size": st.st_size,
+                              "mtime": st.st_mtime}
+        return sorted(seen.values(), key=lambda x: x["mtime"], reverse=True)
+
+    def is_sent_file(self, name):
+        """浏览器能否访问该文件：必须是电脑主动发送过的"""
+        safe = safe_filename(name or "")
+        if not safe:
+            return False
+        for f in self.sent_files:
+            if safe_filename(str(f.get("name") or "")) == safe:
+                return True
+        return False
+
+    def get_outgoing_texts(self, limit=50):
+        """电脑主动发给手机的文字（浏览器只显示这些）"""
+        merged = [{"text": t["text"], "time": t["time"], "from": "pc"}
+                  for t in self.outgoing_texts]
+        merged.sort(key=lambda x: x["time"], reverse=True)
+        return merged[:limit]
+
 
 # ==================== HTTP 处理器 ====================
 
@@ -1138,29 +1665,129 @@ class _TransferHandler(BaseHTTPRequestHandler):
     """处理手机端的 HTTP 请求"""
 
     engine = None            # 由 TransferEngine.start 注入
-    server_version = "CleanMasterTransfer/1.0"
+    server_version = "HeShuHS/1.0"
 
     # 必须声明 HTTP/1.1：
     #   1) WebSocket 升级要求 HTTP/1.1，HTTP/1.0 的 101 响应会被 OkHttp 等
     #      严格客户端直接拒绝，导致手机端连不上实时通道
     #   2) 配合 Content-Length 正确设置，keep-alive 才能正常工作
     protocol_version = "HTTP/1.1"
+    timeout = 60          # 慢速连接防护；WS 有 15 秒心跳，不受影响
 
     # 关闭默认的日志输出，避免刷屏
     def log_message(self, fmt, *args):
         pass
 
+    def handle(self):
+        """全局连接上限：每个 TCP 连接只占用一个槽位"""
+        eng = getattr(self, "engine", None)
+        if eng is not None and not eng.acquire_connection():
+            try:
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            except Exception:
+                pass
+            return
+        try:
+            super().handle()
+        finally:
+            if eng is not None:
+                eng.release_connection()
+
+    def _security_headers(self, allow_inline=False):
+        if allow_inline:
+            # 手机网页是单文件：内联 CSS/JS 与 onclick 处理器必须放行，
+            # 否则浏览器会执行 script-src 'none'，页面永远停在“加载中”。
+            csp = ("default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                   "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+                   "media-src 'self' blob:; frame-src 'self'; connect-src 'self'")
+        else:
+            csp = "default-src 'self'; script-src 'none'"
+        for key, value in (
+                ("X-Content-Type-Options", "nosniff"),
+                ("Referrer-Policy", "no-referrer"),
+                ("X-Frame-Options", "DENY"),
+                ("Cache-Control", "no-store"),
+                ("Content-Security-Policy", csp),
+                ("X-HS-Device-Bound", getattr(self, "_device_bound", "") or "0")):
+            try:
+                self.send_header(key, value)
+            except Exception:
+                pass
+
+    # ---------- v3：设备绑定 / 能力 ----------
+
+    def _device_header(self):
+        """握手/请求头里的设备 ID（Android DeviceIdentity 产出）。"""
+        try:
+            return (self.headers.get("X-HS-Device") or "").strip()
+        except Exception:
+            return ""
+
+    def _bind_device(self, token=""):
+        """把 ``X-HS-Device`` 交给信任库绑定/更新；返回绑定后的设备 ID（失败空串）。
+
+        只做"登记 + 绑定到 token"，不做鉴权：鉴权在 ``check_token`` 里按
+        已绑定设备 ID 比对，未绑定的 token 走首次信任（TOFU）。
+        """
+        did = self._device_header()
+        if not did:
+            self._device_bound = ""
+            return ""
+        link = getattr(self.engine, "link", None)
+        if link is None:
+            return ""
+        token = token or (self.headers.get("X-Transfer-Token", "") or "")
+        if not token:
+            # 没有配对凭据（浏览器 PIN 路径）时不写入信任库，避免被未授权请求污染
+            self._device_bound = ""
+            return ""
+        name = ""
+        try:
+            name = (self.headers.get("X-HS-Device-Name") or "").strip()
+            if name:
+                name = urllib.parse.unquote(name)
+        except Exception:
+            name = ""
+        ip = self.client_address[0] if self.client_address else ""
+        try:
+            bound = link.bind_device(token, did, name=name, ip=ip)
+        except Exception:
+            bound = ""
+        self._device_bound = bound or ""
+        return self._device_bound
+
+    def _device_allowed(self, capability):
+        """按信任库判断能力；浏览器 PIN 路径与旧部署一律放行。"""
+        link = getattr(self.engine, "link", None)
+        fn = getattr(link, "device_allowed", None) if link is not None else None
+        if fn is None:
+            return True
+        if not self._device_header():
+            return True
+        if not (self.headers.get("X-Transfer-Token", "") or ""):
+            return True          # 没有 token 说明走的是浏览器 PIN 认证
+        try:
+            return bool(fn(self._device_header(), capability))
+        except Exception:
+            return True
+
     # ---------- 工具 ----------
 
     def _client_ok(self):
-        """只允许局域网访问；开了跨网络模式才放行公网来源（仍需访问码/token）"""
+        """只允许局域网访问；跨网分支也必须通过 Host/Origin 校验"""
         try:
             ip = self.client_address[0]
         except Exception:
             return False
+        allow_wan = bool(getattr(self.engine, "allow_wan", False))
+        if not self.engine.host_ok(self.headers):
+            return False
         if is_private_ip(ip):
             return True
-        return bool(getattr(self.engine, "allow_wan", False))
+        # 跨网络：必须显式开启 allow_wan 且设置了 PIN（不允许公网空 PIN）
+        return bool(allow_wan and getattr(self.engine, "pin", ""))
 
     def _is_app_client(self):
         """识别手机 App（浏览器不带这个标识）"""
@@ -1169,27 +1796,56 @@ class _TransferHandler(BaseHTTPRequestHandler):
         ua = self.headers.get("User-Agent", "") or ""
         return "CleanMasterLink" in ua
 
-    def _pin_ok(self, query):
-        """校验访问码 / App token"""
-        # App 已配对时优先用 token 认证：这样即使用户给浏览器设了 PIN，
-        # 也不会把已配对的 App 挡在门外（否则上传/列表/下载全 401）。
-        link = getattr(self.engine, "link", None)
-        tok = ""
-        if link is not None:
-            tok = (query.get("token") or [""])[0]
-            if not tok:
-                tok = self.headers.get("X-Transfer-Token", "") or ""
-            if tok:
-                if link.pairing.check_token(tok):
-                    return True
-                # 带了 token 但已被吊销 / 失效：直接拒绝。
-                # 这正是"断开连接后旧 App 还继续轮询、发消息"要被堵住的入口。
-                return False
+    def _is_browser_view(self):
+        """
+        浏览器扫码页：没有 App 的 token / 设备标识。
+        这类请求只能看到电脑主动发送给手机的文件与文字，不暴露整个接收目录。
+        """
+        if (self.headers.get("X-Transfer-Token") or "").strip():
+            return False
+        return not bool(self._device_header())
 
-        # App 必须持有有效 token：断开连接时电脑会吊销 token，
-        # 这样"断开后还能轮询消息 / 继续发消息"的路子就被堵住了。
+    def _signed_request(self):
+        """v2 请求必须带签名；浏览器 UI 路径继续走 PIN。
+
+        注意：只要出现 X-Transfer-Token，就视为 v2 会话请求，
+        不能依赖 X-Client/User-Agent 判断，否则攻击者去掉 App 标识即可绕过签名。
+        """
+        return bool(self.headers.get("X-HS-Sig")) or \
+            bool((self.headers.get("X-Transfer-Token") or "").strip())
+
+    def _signed_path(self, method, path):
+        if method == "GET":
+            return (path in SIGNED_GET_PATHS
+                    or any(path.startswith(p) for p in SIGNED_GET_PREFIXES))
+        return path in SIGNED_POST_PATHS
+
+    def _pin_ok(self, query):
+        """校验访问码 / App token；?token= 默认拒绝（仅 allow_legacy 允许）"""
+        # App 已配对时优先用 token 认证；token 只能走请求头，不进 URL
+        link = getattr(self.engine, "link", None)
+        tok = self.headers.get("X-Transfer-Token", "") or ""
+        if not tok and getattr(self.engine, "allow_legacy", False):
+            tok = (query.get("token") or [""])[0]
+        if link is not None and tok:
+            ip = self.client_address[0] if self.client_address else ""
+            if link.pairing.check_token(tok, ip=ip,
+                                        device_id=self._device_header()):
+                return True
+            # 带了 token 但已被吊销 / 失效 / 设备不匹配：直接拒绝
+            return False
+
+        # App 必须持有有效 token
         if self._is_app_client():
             return False
+
+        # 同一局域网直接放行：开源、简单，不再要求输入访问码。
+        # 跨网络（公网 / 跨网段）仍必须设置并输入访问码。
+        try:
+            if is_private_ip(self.client_address[0]):
+                return True
+        except Exception:
+            pass
 
         pin = getattr(self.engine, "pin", "") or ""
         if not pin:
@@ -1206,7 +1862,90 @@ class _TransferHandler(BaseHTTPRequestHandler):
             m = re.search(r"cm_pin=([^;]+)", cookie)
             if m:
                 given = urllib.parse.unquote(m.group(1))
-        return given == pin
+        if not given:
+            return False
+        # 按来源 IP 限流 + 常数时间比较；空 PIN 不计失败，避免网页首次加载被误锁
+        ip = self.client_address[0] if self.client_address else ""
+        if not hs_netguard.PIN_LIMITER.allow(ip):
+            return False
+        if not hs_netguard.PIN_GLOBAL_LIMITER.allow("__global__"):
+            return False
+        ok = hs_netguard.secrets_compare(given, pin)
+        if ok:
+            hs_netguard.PIN_LIMITER.note_success(ip)
+            hs_netguard.PIN_GLOBAL_LIMITER.note_success("__global__")
+        else:
+            hs_netguard.PIN_LIMITER.note_failure(ip)
+            hs_netguard.PIN_GLOBAL_LIMITER.note_failure("__global__")
+        return ok
+
+    def _buffer_body(self):
+        """
+        把请求体缓冲到 SpooledTemporaryFile（>8MB 落磁盘），边读边算 SHA-256。
+        签名校验成功后自头部重放，业务逻辑仍可按流式方式读取。
+        """
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except Exception:
+            length = 0
+        if length < 0 or length > MAX_UPLOAD_BYTES:
+            return None
+        digest = hashlib.sha256()
+        spool = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024)
+        left = length
+        while left > 0:
+            chunk = self.rfile.read(min(CHUNK, left))
+            if not chunk:
+                break
+            digest.update(chunk)
+            spool.write(chunk)
+            left -= len(chunk)
+        spool.seek(0)
+        self.rfile = spool
+        self._cached_body = spool
+        return digest.hexdigest()
+
+    def _signature_ok(self, method, path):
+        """
+        v2 签名校验：token → TTL/IP → 时钟/nonce/seq → HMAC。
+        任一步失败返回 False，调用方立即 401/403 且不执行业务逻辑。
+        """
+        link = getattr(self.engine, "link", None)
+        if link is None:
+            self._send_json({"error": "协同服务未启用"}, 503)
+            return False
+        token = self.headers.get("X-Transfer-Token", "") or ""
+        if not token:
+            self._send_json({"error": "缺少会话凭据"}, 401)
+            return False
+        ip = self.client_address[0] if self.client_address else ""
+        if not link.pairing.check_token(token, ip=ip,
+                                        device_id=self._device_header()):
+            self._send_json({"error": "凭据无效、来自其他网段或设备不匹配",
+                             "needPair": True}, 401)
+            return False
+        body_hex = "" if method == "GET" else self._buffer_body()
+        if body_hex is None:
+            self._send_json({"error": "请求体过大"}, 413)
+            return False
+        ok, _seq, reason = link.pairing.sig_verifier.verify(
+            token, self.headers.get("X-HS-Sig"),
+            link.pairing.key_for_token(token), method, path, b"",
+            body_sha256=body_hex)
+        if not ok:
+            status = 403 if reason != "timestamp out of window" else 401
+            self._send_json({"error": "请求签名校验失败：%s" % reason}, status)
+            return False
+        return True
+
+    def _auth_gate(self, method, path, query):
+        """True=可以继续；False=已发出错误响应且不得执行业务逻辑"""
+        if (query.get("token") and not getattr(self.engine, "allow_legacy", False)):
+            self._send_json({"error": "URL token 已废弃，请使用请求头"}, 403)
+            return False
+        if not self._signed_path(method, path) or not self._signed_request():
+            return True
+        return self._signature_ok(method, path)
 
     def _send_json(self, obj, status=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -1214,6 +1953,7 @@ class _TransferHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self._security_headers()
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -1225,6 +1965,11 @@ class _TransferHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        # 手机浏览器会长期缓存旧页面，升级后必须强制重新拉取
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
+        self._security_headers(allow_inline=True)
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -1275,12 +2020,25 @@ class _TransferHandler(BaseHTTPRequestHandler):
             self._send_html(MOBILE_HTML)
             return
 
-        if not self._pin_ok(query):
+        if not self._auth_gate("GET", path, query):
+            return
+        if self._signed_path("GET", path) and self._signed_request():
+            pass   # 签名校验已覆盖 token 鉴权，无需再走 PIN
+        elif not self._pin_ok(query):
             self._send_json({"error": "需要访问码", "need_pin": True}, 401)
             return
 
         if path == "/api/files":
-            items = self.engine.list_shared_files()
+            self._bind_device()
+            if not self._device_allowed("files"):
+                self._send_json({"error": "该设备未获得文件传输权限",
+                                 "capability": "files"}, 403)
+                return
+            # 浏览器扫码页只能看到电脑主动发过的文件；App 仍可浏览整个接收目录
+            if self._is_browser_view():
+                items = self.engine.list_sent_files()
+            else:
+                items = self.engine.list_shared_files()
             out = []
             for i in items:
                 out.append({
@@ -1297,21 +2055,46 @@ class _TransferHandler(BaseHTTPRequestHandler):
 
         if path == "/api/preview":
             name = (query.get("name") or [""])[0]
+            if self._is_browser_view() and not self.engine.is_sent_file(name):
+                self._send_json({"error": "浏览器只能查看电脑发送的文件"}, 403)
+                return
             self._send_preview(name)
             return
 
         if path == "/api/texts":
-            items = self.engine.get_all_texts()
+            # 浏览器只显示电脑发出去的文字；App 仍可看完整往来
+            if self._is_browser_view():
+                items = self.engine.get_outgoing_texts()
+            else:
+                items = self.engine.get_all_texts()
             self._send_json({"items": items})
             return
 
         if path == "/api/messages":
             # 统一会话流：文字 + 文件，按时间正序（客户端直接顺序渲染）
-            self._send_json({"items": self.engine.get_messages(limit=300)})
+            # App 请求按设备隔离，只返回该手机与电脑的交互；浏览器只保留电脑发出的内容
+            device = ""
+            if self._device_header():
+                try:
+                    link = getattr(self.engine, "link", None)
+                    if link is not None:
+                        device = link.device_name(self._device_header())
+                except Exception:
+                    device = ""
+            items = self.engine.get_messages(
+                limit=300, for_device=device or None)
+            if self._is_browser_view():
+                # 浏览器只保留电脑发出去的内容，且不暴露本机磁盘路径
+                items = [dict((k, v) for k, v in m.items() if k != "path")
+                         for m in items if m.get("dir") == "pc->phone"]
+            self._send_json({"items": items})
             return
 
         if path.startswith("/download/"):
             name = urllib.parse.unquote(path[len("/download/"):])
+            if self._is_browser_view() and not self.engine.is_sent_file(name):
+                self._send_json({"error": "浏览器只能下载电脑发送的文件"}, 403)
+                return
             inline = (query.get("inline") or ["0"])[0] in ("1", "true", "yes")
             self._serve_file(name, inline=inline)
             return
@@ -1322,6 +2105,20 @@ class _TransferHandler(BaseHTTPRequestHandler):
                 "files": len(self.engine.received_files),
                 "texts": len(self.engine.received_texts),
             })
+            return
+
+        if path == "/api/upload_status":
+            sid = (query.get("id") or [""])[0]
+            try:
+                import hs_resume
+                st = hs_resume.ResumeStore(self.engine.save_dir).status(sid)
+            except Exception:
+                st = None
+            if not st:
+                self._send_json({"error": "会话不存在或已过期"}, 404)
+                return
+            self._send_json({"id": sid, "offset": st.get("offset", 0),
+                             "size": st.get("size", 0), "name": st.get("name", "")})
             return
 
         self._send_json({"error": "未找到"}, 404)
@@ -1354,9 +2151,9 @@ class _TransferHandler(BaseHTTPRequestHandler):
     def _send_preview(self, name):
         """返回文本文件的前几 KB，供手机端直接预览（不必先下载整份）"""
         safe = safe_filename(name)
-        full = os.path.join(self.engine.save_dir, safe)
-        if not os.path.isfile(full):
-            self._send_json({"error": "文件不存在"}, 404)
+        full = hs_netguard.safe_resolve_under(self.engine.save_dir, safe)
+        if not full:
+            self._send_json({"error": "文件不存在或不允许通过符号链接访问"}, 404)
             return
         kind = self._file_kind(safe)
         if kind != "text":
@@ -1407,9 +2204,9 @@ class _TransferHandler(BaseHTTPRequestHandler):
         inline=True 时用 inline 让浏览器直接渲染，否则按附件下载。
         """
         safe = safe_filename(name)
-        full = os.path.join(self.engine.save_dir, safe)
-        if not os.path.isfile(full):
-            self._send_json({"error": "文件不存在"}, 404)
+        full = hs_netguard.safe_resolve_under(self.engine.save_dir, safe)
+        if not full:
+            self._send_json({"error": "文件不存在或不允许通过符号链接访问"}, 404)
             return
         try:
             size = os.path.getsize(full)
@@ -1450,6 +2247,7 @@ class _TransferHandler(BaseHTTPRequestHandler):
                          ("inline" if inline else "attachment")
                          + "; filename*=UTF-8''" + quoted)
         self.send_header("Accept-Ranges", "bytes")
+        self._security_headers()
         if status == 206:
             self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
         self.end_headers()
@@ -1471,28 +2269,42 @@ class _TransferHandler(BaseHTTPRequestHandler):
         """
         处理 WebSocket 升级请求。
 
-        App 必须带配对 token（?token=xxx）。没配对的连接直接拒绝，
-        避免局域网内任何设备都能同步剪贴板——那等于把剪贴板公开了。
+        token 优先取请求头 X-Transfer-Token；浏览器用
+        Sec-WebSocket-Protocol: cmlink, <token>。旧的 ?token= 仅为兼容保留。
+        没配对的连接直接拒绝，避免局域网内任何设备都能同步剪贴板。
         """
         link = getattr(self.engine, "link", None)
         if link is None:
             self._send_json({"error": "协同服务未启用"}, 503)
             return
 
-        token = (query.get("token") or [""])[0]
+        token = self.headers.get("X-Transfer-Token", "") or ""
+        if not token and getattr(self.engine, "allow_legacy", False):
+            token = (query.get("token") or [""])[0]
         if not token:
-            # 兼容把 token 放在请求头里的客户端（App 早期版本/未来其它端）
-            token = self.headers.get("X-Transfer-Token", "") or ""
-        if not link.pairing.check_token(token):
-            self._send_json({"error": "未配对或 token 无效，请先在电脑上配对",
+            # 浏览器无法自定义请求头，用子协议携带 token（不进 URL）
+            proto = self.headers.get("Sec-WebSocket-Protocol", "") or ""
+            for part in proto.split(","):
+                part = part.strip()
+                if part and part != "cmlink":
+                    token = part
+                    break
+        ip = self.client_address[0] if self.client_address else ""
+        device_id = self._device_header()
+        if not link.pairing.check_token(token, ip=ip, device_id=device_id):
+            self._send_json({"error": "未配对、token 无效或设备不匹配，请先在电脑上配对",
                              "needPair": True}, 403)
             return
 
-        session = perform_handshake(self)
+        # 设备绑定放在握手前：101 响应里带上绑定结果，手机可据此提示"信任状态"
+        bound = self._bind_device(token)
+        session = perform_handshake(
+            self, host_check=self.engine.host_ok,
+            extra_headers={"X-HS-Device-Bound": bound or "0"})
         if session is None:
             return
         self.close_connection = True
-        link.attach_session(session, token)
+        link.attach_session(session, token, device_id=device_id)
 
     def do_POST(self):
         if not self._client_ok():
@@ -1502,14 +2314,15 @@ class _TransferHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
-
-        # 配对接口是"用 6 位访问码换 token"的入口，本身不能要求 token；
-        # 保护手段是仅局域网 / 跨网开关 + 访问码 + 成功后立即换码。
+        if not self._auth_gate("POST", path, query):
+            return
         if path == "/api/pair":
             self._handle_pair()
             return
 
-        if not self._pin_ok(query):
+        if self._signed_path("POST", path) and self._signed_request():
+            pass
+        elif not self._pin_ok(query):
             self._send_json({"error": "需要访问码", "need_pin": True}, 401)
             return
 
@@ -1519,21 +2332,154 @@ class _TransferHandler(BaseHTTPRequestHandler):
         if path == "/api/upload":
             self._handle_upload()
             return
+        if path == "/api/upload_begin":
+            self._handle_upload_begin()
+            return
+        if path == "/api/upload_chunk":
+            self._handle_upload_chunk(query)
+            return
+        if path == "/api/upload_finish":
+            self._handle_upload_finish()
+            return
+        if path == "/api/revoke":
+            self._handle_revoke()
+            return
+        if path == "/api/message_delete":
+            self._handle_message_delete()
+            return
+        if path == "/api/messages_clear":
+            self._handle_messages_clear()
+            return
 
         self._send_json({"error": "未找到"}, 404)
 
+    def _read_json_body(self, limit=8192):
+        length = self._read_body(limit)
+        if length is None:
+            return None
+        try:
+            return json.loads(self.rfile.read(length).decode("utf-8", "ignore") or "{}")
+        except Exception:
+            return None
+
+    def _resume_store(self):
+        import hs_resume
+        return hs_resume.ResumeStore(self.engine.save_dir)
+
+    def _handle_upload_begin(self):
+        self._bind_device()
+        if not self._device_allowed("files"):
+            self._send_json({"error": "该设备未获得文件传输权限",
+                             "capability": "files"}, 403)
+            return
+        data = self._read_json_body()
+        if not data:
+            self._send_json({"error": "格式错误"}, 400)
+            return
+        try:
+            size = int(data.get("size", 0) or 0)
+        except Exception:
+            size = 0
+        ok, left = self.engine.reserve_upload(size)
+        if not ok:
+            self._send_json({"error": "上传总配额已满，剩余 %d 字节" % left}, 413)
+            return
+        try:
+            info, err = self._resume_store().begin(
+                data.get("name", ""), size, data.get("sha256", ""))
+        except Exception as e:
+            self.engine.release_upload(size)
+            self._send_json({"error": str(e)}, 500)
+            return
+        if err:
+            self.engine.release_upload(size)
+            self._send_json({"error": err}, 400)
+            return
+        self.engine._resume_reserved[info["id"]] = size
+        self._send_json(info)
+
+    def _handle_upload_chunk(self, query):
+        sid = (query.get("id") or [""])[0]
+        try:
+            offset = int((query.get("offset") or ["0"])[0])
+        except Exception:
+            offset = 0
+        length = self._read_body(8 * 1024 * 1024)
+        if length is None:
+            self._send_json({"error": "分片为空或过大（单次上限 8MB）"}, 413)
+            return
+        try:
+            data = self.rfile.read(length)
+            info, err = self._resume_store().append(sid, offset, data)
+        except Exception as e:
+            self._send_json({"error": str(e)}, 500)
+            return
+        if err:
+            self._send_json({"error": err, "offset": (info or {}).get("offset", 0)}, 409)
+            return
+        self._send_json(info)
+
+    def _handle_upload_finish(self):
+        data = self._read_json_body()
+        if not data:
+            self._send_json({"error": "格式错误"}, 400)
+            return
+        sid = str(data.get("id", "") or "")
+        reserved = self.engine._resume_reserved.pop(sid, 0)
+        try:
+            info, err = self._resume_store().finish(
+                sid, data.get("sha256", ""))
+        except Exception as e:
+            self.engine.release_upload(reserved)
+            self._send_json({"error": str(e)}, 500)
+            return
+        if err:
+            self.engine.release_upload(reserved)
+            self._send_json({"error": err}, 400)
+            return
+        device, token = self._sender_identity()
+        now = time.time()
+        with self.engine._lock:
+            self.engine.received_files.append({
+                "name": info["name"], "size": info["size"],
+                "time": datetime.now().strftime("%m-%d %H:%M:%S"),
+                "ts": now, "device": device, "path": info["path"],
+                "sha256": info.get("sha256", ""),
+            })
+        if getattr(self.engine, "history", None) is not None:
+            try:
+                self.engine.history.add("file", "phone->pc", device,
+                                        name=info["name"], size=info["size"],
+                                        path=info["path"], when=now,
+                                        sha256=info.get("sha256", ""))
+            except Exception:
+                pass
+        link = getattr(self.engine, "link", None)
+        # 不再把上传文件广播给其它手机：每台手机只看到自己与电脑的会话
+        self.engine._notify()
+        out = {"ok": True}
+        out.update(info)
+        self._send_json(out)
+
     def _handle_pair(self):
         """
-        配对接口：手机提交电脑上显示的 6 位访问码，换取长期 token。
-        这个接口不走 PIN 校验（此时用户还没有 token），
-        但受限于"仅局域网访问"+ 6 位码 + 配对成功后立即换码。
+        配对接口：
+          v1: 6 位访问码换 token（限流 + 成功后立即换码）
+          v2: grant_code 一次性兑换，或 二维码 token+code 验签后确认
         """
         link = getattr(self.engine, "link", None)
         if link is None:
             self._send_json({"ok": False, "error": "协同服务未启用"}, 503)
             return
 
-        length = self._read_body(4096)
+        # 按 IP 限流，阻断 6 位码暴力枚举
+        ip = self.client_address[0] if self.client_address else ""
+        if (not hs_netguard.PAIR_LIMITER.allow(ip)
+                or not hs_netguard.PAIR_GLOBAL_LIMITER.allow("__global__")):
+            self._send_json({"ok": False, "error": "尝试过于频繁，请稍后再试"}, 429)
+            return
+
+        length = self._read_body(8192)
         if length is None:
             self._send_json({"ok": False, "error": "请求为空"}, 400)
             return
@@ -1544,16 +2490,94 @@ class _TransferHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": "格式错误"}, 400)
             return
 
-        code = str(data.get("code", "")).strip()
         device = str(data.get("device", "未知设备"))[:60]
+        if int(data.get("v") or 0) == 2:
+            grant_code = str(data.get("grant_code") or "").strip()
+            if grant_code:
+                # UDP CONNECT_ACCEPT 带来的一次性凭据：60s + 单用 + IP 绑定
+                rec = link.pairing.redeem_grant_code(grant_code, device, ip)
+            else:
+                token = str(data.get("token") or "").strip()
+                rec = None
+                if token:
+                    body_hex = hashlib.sha256(raw).hexdigest()
+                    ok, _seq, _reason = link.pairing.sig_verifier.verify(
+                        token, self.headers.get("X-HS-Sig"),
+                        link.pairing.key_for_token(token), "POST", "/api/pair",
+                        b"", body_sha256=body_hex)
+                    if ok:
+                        claimed = link.pairing.consume_pairing_code(
+                            data.get("code", ""), device, ip)
+                        if claimed and claimed.get("token") == token:
+                            rec = claimed
+            if not rec:
+                hs_netguard.PAIR_LIMITER.note_failure(ip)
+                hs_netguard.PAIR_GLOBAL_LIMITER.note_failure("__global__")
+                self._send_json({"ok": False, "error": "配对凭据无效或已过期"}, 403)
+                return
+            hs_netguard.PAIR_LIMITER.note_success(ip)
+            hs_netguard.PAIR_GLOBAL_LIMITER.note_success("__global__")
+            self._send_json({
+                "ok": True, "v": 2, "token": rec["token"],
+                "key": rec["key"], "nonce": rec["nonce"],
+                "udp_secret": rec["udp_secret"], "expires_at": rec["expires_at"],
+            })
+            return
+
+        code = str(data.get("code", "")).strip()
         token = link.pair(code, device)
         if not token:
+            # PairingManager 内部会在连续失败 5 次时自动换码
+            hs_netguard.PAIR_LIMITER.note_failure(ip)
+            hs_netguard.PAIR_GLOBAL_LIMITER.note_failure("__global__")
             self._send_json({"ok": False, "error": "访问码错误"}, 403)
             return
+        hs_netguard.PAIR_LIMITER.note_success(ip)
+        hs_netguard.PAIR_GLOBAL_LIMITER.note_success("__global__")
         self._send_json({"ok": True, "token": token})
+
+    def _handle_message_delete(self):
+        """删除单条会话消息（组合消息会连同附件一起删）。"""
+        data = self._read_json_body(16384)
+        if not data:
+            self._send_json({"ok": False, "error": "格式错误"}, 400)
+            return
+        ok = self.engine.delete_message(data)
+        device, _token = self._sender_identity()
+        self._send_json({
+            "ok": bool(ok),
+            "items": self.engine.get_messages(limit=300, for_device=device or None),
+        })
+
+    def _handle_messages_clear(self):
+        """清空会话记录（不删除共享目录里的文件本体）。"""
+        self.engine.clear_messages()
+        device, _token = self._sender_identity()
+        self._send_json({
+            "ok": True,
+            "items": self.engine.get_messages(limit=300, for_device=device or None),
+        })
+
+    def _handle_revoke(self):
+        """签名保护的吊销入口：撤销 token 并立即关闭该设备所有通道"""
+        link = getattr(self.engine, "link", None)
+        if link is None:
+            self._send_json({"error": "协同服务未启用"}, 503)
+            return
+        token = self.headers.get("X-Transfer-Token", "") or ""
+        if not token:
+            self._send_json({"error": "缺少会话凭据"}, 401)
+            return
+        ok = bool(link.pairing.revoke(token))
+        self._send_json({"ok": True, "revoked": ok})
 
     def _handle_text(self):
         """接收手机发来的文字"""
+        self._bind_device()
+        if not self._device_allowed("files"):
+            self._send_json({"error": "该设备未获得文件与文字权限",
+                             "capability": "files"}, 403)
+            return
         length = self._read_body(MAX_TEXT_LEN)
         if length is None:
             self._send_json({"error": "内容为空或过大"}, 400)
@@ -1571,32 +2595,32 @@ class _TransferHandler(BaseHTTPRequestHandler):
             return
 
         device, token = self._sender_identity()
-        with self.engine._lock:
-            self.engine.received_texts.append({
-                "text": text,
-                "time": datetime.now().strftime("%m-%d %H:%M:%S"),
-                "ts": time.time(),
-                "device": device,
-            })
-            if len(self.engine.received_texts) > 200:
-                self.engine.received_texts = self.engine.received_texts[-200:]
-        # 让其它手机也能实时看到（手机之间互发）
-        link = getattr(self.engine, "link", None)
-        if link is not None:
-            try:
-                link.push_peer_text(text, device, exclude_token=token)
-            except Exception:
-                pass
+        self.engine.record_received_text({
+            "text": text,
+            "time": datetime.now().strftime("%m-%d %H:%M:%S"),
+            "ts": time.time(),
+            "device": device,
+            "group": str(data.get("group", "") or "").strip()[:64],
+        })
+        # 不再把一台手机的文字转发给其它手机：每台手机只看到自己的会话
         self.engine._notify()
         self._send_json({"ok": True})
 
     def _sender_identity(self):
-        """从 URL / 请求头里的 token 反查设备名，拿不到就当网页访客"""
-        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-        token = (query.get("token") or [""])[0] or self.headers.get("X-Transfer-Token", "") or ""
+        """从请求头 token / 设备摘要反查设备名；?token= 默认拒绝（仅 allow_legacy）"""
+        token = self.headers.get("X-Transfer-Token", "") or ""
+        if not token and getattr(self.engine, "allow_legacy", False):
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            token = (query.get("token") or [""])[0]
         device = ""
         link = getattr(self.engine, "link", None)
-        if link is not None and token:
+        device_id = self._device_header()
+        if link is not None and device_id:
+            try:
+                device = link.device_name(device_id) or ""
+            except Exception:
+                device = ""
+        if not device and link is not None and token:
             try:
                 device = link.pairing.device_of(token) or ""
             except Exception:
@@ -1605,6 +2629,11 @@ class _TransferHandler(BaseHTTPRequestHandler):
 
     def _handle_upload(self):
         """接收手机上传的文件（流式落盘）"""
+        self._bind_device()
+        if not self._device_allowed("files"):
+            self._send_json({"error": "该设备未获得文件传输权限",
+                             "capability": "files"}, 403)
+            return
         ctype = self.headers.get("Content-Type", "") or ""
         if "multipart/form-data" not in ctype.lower():
             self._send_json({"error": "需要 multipart/form-data"}, 400)
@@ -1626,63 +2655,121 @@ class _TransferHandler(BaseHTTPRequestHandler):
         except Exception as e:
             self._send_json({"error": f"无法创建保存目录：{e}"}, 500)
             return
+        # 上传前留出 512MB 余量，避免把系统盘写满
+        if not hs_netguard.disk_ok(self.engine.save_dir, need_bytes=length):
+            self._send_json({"error": "磁盘剩余空间不足，已停止接收"}, 507)
+            return
+
+        ok_quota, left = self.engine.reserve_upload(length)
+        if not ok_quota:
+            self._send_json({"error": "上传总配额已满，剩余 %d 字节" % left}, 413)
+            return
 
         mp = _MultipartStream(self.rfile, boundary, length)
         device, token = self._sender_identity()
         saved = []
-        while True:
-            headers = mp.next_part()
-            if headers is None:
-                break
-            disp = headers.get("content-disposition", "")
-            field, filename = parse_content_disposition(disp)
-            if not filename:
-                # 非文件字段，丢弃内容
+        written_paths = []
+        group = ""
+        pending_text = ""
+        try:
+            while True:
                 try:
-                    mp.stream_to(io.BytesIO())
+                    headers = mp.next_part()
                 except Exception:
                     break
-                continue
+                if headers is None:
+                    break
+                disp = headers.get("content-disposition", "")
+                field, filename = parse_content_disposition(disp)
+                if not filename:
+                    # 普通表单字段：group/text 用于「文字 + 附件」合并发送，
+                    # 其余字段直接丢弃内容
+                    if field in ("group", "text"):
+                        buf = _FieldBuffer()
+                        try:
+                            mp.stream_to(buf)
+                        except Exception:
+                            break
+                        raw = buf.getvalue()
+                        if field == "group":
+                            group = raw.decode("utf-8", errors="ignore").strip()[:64]
+                        else:
+                            pending_text = raw.decode(
+                                "utf-8", errors="ignore").strip()[:MAX_TEXT_LEN]
+                    else:
+                        try:
+                            mp.stream_to(io.BytesIO())
+                        except Exception:
+                            break
+                    continue
 
-            safe = safe_filename(filename)
-            # 重名时自动加序号
-            target = os.path.join(self.engine.save_dir, safe)
-            if os.path.exists(target):
-                stem, ext = os.path.splitext(safe)
-                stamp = datetime.now().strftime("%H%M%S")
-                safe = f"{stem}_{stamp}{ext}"
-                target = os.path.join(self.engine.save_dir, safe)
+                safe = safe_filename(filename)
+                # 循环查重，避免同秒同名覆盖；不再用时间戳硬拼
+                target = hs_netguard.unique_target(self.engine.save_dir, safe)
+                safe = os.path.basename(target)
+                written_paths.append(target)
 
-            written = 0
-            try:
-                with open(target, "wb") as f:
-                    written = mp.stream_to(f)
-            except Exception as e:
-                self._send_json({"error": f"写入失败：{e}"}, 500)
-                return
+                written = 0
+                try:
+                    with open(target, "wb") as f:
+                        written = mp.stream_to(f)
+                except Exception as e:
+                    self._send_json({"error": f"写入失败：{e}"}, 500)
+                    return
 
-            if written <= 0:
-                # 空文件也保留（有些场景确实传空文件），但记录一下
-                pass
+                if written <= 0:
+                    # 空文件也保留（有些场景确实传空文件），但记录一下
+                    pass
 
-            with self.engine._lock:
-                self.engine.received_files.append({
-                    "name": safe,
-                    "size": written,
+                now = time.time()
+                with self.engine._lock:
+                    self.engine.received_files.append({
+                        "name": safe,
+                        "size": written,
+                        "time": datetime.now().strftime("%m-%d %H:%M:%S"),
+                        "ts": now,
+                        "device": device,
+                        "path": target,
+                        "group": group,
+                    })
+                if getattr(self.engine, "history", None) is not None:
+                    try:
+                        self.engine.history.add("file", "phone->pc", device,
+                                                name=safe, size=written, path=target,
+                                                when=now, group=group)
+                    except Exception:
+                        pass
+                # 其它手机也能实时看到这个文件（手机之间互发）
+                link = getattr(self.engine, "link", None)
+                if link is not None:
+                    try:
+                        link.push_file(safe, written, from_device=device,
+                                       exclude_token=token)
+                    except Exception:
+                        pass
+                saved.append({"name": safe, "size": written})
+
+            # 文字与附件在同一个请求里：等文件全部落盘后再记文字，
+            # 电脑端会话里就是一条合并消息，不会出现「只有文字、文件丢了」
+            if pending_text and saved:
+                self.engine.record_received_text({
+                    "text": pending_text,
                     "time": datetime.now().strftime("%m-%d %H:%M:%S"),
                     "ts": time.time(),
                     "device": device,
-                    "path": target,
+                    "group": group,
                 })
-            # 其它手机也能实时看到这个文件（手机之间互发）
-            link = getattr(self.engine, "link", None)
-            if link is not None:
-                try:
-                    link.push_file(safe, written, from_device=device,
-                                   exclude_token=token)
-                except Exception:
-                    pass
-            saved.append({"name": safe, "size": written})
+        finally:
+            # 中断/异常：清理未完成的落盘文件，避免写满磁盘
+            if not saved or len(saved) < len(written_paths):
+                for path in written_paths[len(saved):]:
+                    try:
+                        os.remove(path)
+                    except Exception:
+                        pass
+            # 配额只用于限制同一时刻的占用：请求结束就归还。
+            # 否则累计上传几个大文件后，之后所有上传都会报「配额已满」。
+            self.engine.release_upload(length)
 
         self.engine._notify()
         self._send_json({"ok": True, "count": len(saved), "files": saved})

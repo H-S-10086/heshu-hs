@@ -1,34 +1,121 @@
-# 安全策略
+# 安全策略（SECURITY）
 
 ## 支持版本
 
-| 版本 | 是否维护 |
-| --- | --- |
-| 2.x | ✅ |
-| 1.x | ❌ |
+| 版本 | 协议 | 是否维护 |
+| --- | --- | --- |
+| PC 3.0.0 + Android 3.0.0（versionCode 17） | v2 | ✅ 当前版本 |
+| PC 2.2.x + Android 2.0.x | v2 | ⚠️ 仅安全修复，至 3.1.0 发布后 90 天 |
+| PC 2.1.x + Android 1.8.x | v1 | ❌ 默认拒绝连接，仅调试用兼容模式 |
+| 1.x | v1 | ❌ |
+
+PC 与 Android 必须成对升级：只有 PC 3.0.0 + Android 3.0.0 组合才被当前版本默认接受。
+单独升级一端会被对方以协议版本不匹配拒绝（这是设计行为，不是缺陷）。
 
 ## 报告漏洞
 
 请**不要**通过公开 Issue 报告安全问题。
 
-推荐方式：使用 GitHub 的私密漏洞报告功能 —— 仓库 **Security → Report a vulnerability**。
+报告渠道（按优先级）：
+
+1. GitHub 私密漏洞报告：仓库 **Security → Report a vulnerability**，或直接访问
+   <https://github.com/H-S-10086/heshu-hs/security/advisories/new>。
+2. GitHub 私信联系维护者 [@H-S-10086](https://github.com/H-S-10086)。
+   个人维护项目，无法承诺固定响应时限，但会尽力在 72 小时内首次回复。
+
+> 行为准则相关的骚扰/不当行为**不属于**安全漏洞，请按
+> [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) 处理；代码/协议漏洞请走私密渠道。
 
 报告中请尽量包含：
 
-- 受影响版本与平台（Windows / Android）
-- 复现步骤或最小验证脚本
-- 影响范围（例如：未授权读取文件、绕过配对、token 失效不彻底）
-- 已知的缓解方式（如有）
+- 受影响版本与平台（Windows / Android / 两者）
+- 复现步骤或最小验证脚本（Python / ADB / 抓包均可）
+- 影响范围：未授权读取文件、绕过配对、token 失效不彻底、提权、拒绝服务…
+- 已知缓解方式（如有）
+- 是否已公开（如已在别处披露，请说明时间线）
 
-## 处理方式
+## 响应时限（SLA）
 
-维护者会在收到报告后尽快确认并评估影响，修复发布前请勿公开细节。由于本项目由个人维护，无法承诺固定的响应时限，但会尽力处理。
+| 等级 | 定义 | 首次响应 | 修复目标 |
+| --- | --- | --- | --- |
+| P0 严重 | 未授权访问文件/麦克风、远程代码执行、密钥泄露 | 24 小时 | 72 小时出补丁 |
+| P1 高 | 绕过配对/鉴权、token 不失效、明文泄露会话密钥 | 48 小时 | 14 天 |
+| P2 中 | 本地权限提升、日志泄露敏感信息、路径穿越 | 5 个工作日 | 下一个 minor |
+| P3 低 | 需物理接触、理论可行但利用成本极高 | 10 个工作日 | 视排期 |
+
+修复发布前请勿公开细节。修复版本发布后，会在 `CHANGELOG.md` 标注
+`Security` 小节，并按需申请 CVE 编号。致谢名单默认使用你的 GitHub ID，
+如希望匿名请提前说明。
 
 ## 安全设计说明
 
-- 传输服务默认只接受局域网私有地址来源。
-- 跨网络访问默认关闭，开启需要数字访问码；设备连接还需要对方确认。
-- App 的 HTTP / WebSocket 请求必须携带有效 token，断开或踢下线时 token 立即吊销。
-- 上传文件名会做安全清洗，防止路径穿越。
-- 手机麦克风音频只做实时播放，不落盘。
-- 项目不依赖云端中转，不收集用户数据。
+- **协议 v2**：配对二维码携带 256-bit 会话密钥 `k`、32B token、16B nonce 与 UDP HMAC 密钥；
+  业务帧采用 HMAC-SHA256 CTR 流加密 + 16B HMAC 标签（Encrypt-then-MAC，**非 AES-GCM**），
+  仅用标准库实现。设计取舍见 [ADR-0002](docs/adr/0002-custom-crypto.md)。
+- **token**：配对后长期有效，首次使用绑定源 IP（同 /24 宽松允许），
+  撤销/移除设备后 1 秒内关闭所有通道。
+- **UDP**：消息带 `HMAC_SHA256(u, canonical_json(...))[:32]`，无 MAC 或校验失败一律丢弃；
+  `CONNECT_ACCEPT` 不再明文回传 token，改为一次性 `grant_code`。
+- **HTTP**：敏感接口需 `X-Transfer-Token` + `X-HS-Sig`（method/path/ts/nonce/seq/body 摘要），
+  容忍 ±300s 时钟偏差，校验失败不进入业务逻辑。
+- **网络暴露面**：传输服务默认只接受局域网私有地址；跨网络访问默认关闭，开启后仍需有效凭据。
+- **权限**：安装器与程序均需要管理员权限，程序启动时通过 UAC 提权；
+  这样系统级清理与服务操作不受限，代价是链路服务常驻高权限（残余风险见威胁模型 T7）。
+- **删除安全**：路径护栏解析最终路径，拒绝 junction/符号链接逃逸与系统关键目录；
+  清理走隔离区 + 清单，支持按批次回滚；中高风险项默认不勾选并要求二次确认。
+- **凭据存储**：Android `allowBackup=false`，避免备份导出凭据；PC 端配置文件权限 0600。
+- **麦克风**：只做实时光传输，绝不落盘；接收端需二次确认。
+- **上传文件**：文件名做安全清洗，杜绝路径穿越；大小上限可配。
+
+完整威胁模型见 [docs/threat-model.md](docs/threat-model.md)，架构见
+[docs/architecture.md](docs/architecture.md)。
+
+## 发布产物验证
+
+每个 Release 提供：
+
+| 产物 | 说明 |
+| --- | --- |
+| `合枢HS_安装包.exe` | Windows 安装包（内置 APK） |
+| `合枢HS.apk` | Android 安装包 |
+| `SHA256SUMS` | 每个分发文件的 SHA-256，格式 `<hash>  <filename>` |
+| `sbom.cdx.json` | CycloneDX 1.4 最小 SBOM（组件 + 哈希） |
+
+校验示例（Windows PowerShell）：
+
+```powershell
+Get-FileHash .\合枢HS_安装包.exe -Algorithm SHA256
+# 与 SHA256SUMS 中的值逐字符比对（不区分大小写）
+```
+
+**Authenticode**：3.0 起部分产物使用代码签名证书。校验方式：
+
+```powershell
+Get-AuthenticodeSignature .\合枢HS_安装包.exe | Format-List Status, SignerCertificate
+# Status 应为 Valid；未签名版本显示 NotSigned（属已知情况，请以 SHA256 为准）
+```
+
+证书指纹（SHA-256）会在 Release Notes 与 `docs/troubleshooting.md` 公布。
+**签名缺失不等于被篡改，但 SHA256 不匹配一定有问题**——请以 `SHA256SUMS` 为最终依据。
+
+## 供应链
+
+- CI：Python 3.10/3.11/3.12 矩阵 + compileall + unittest + 版本守卫；
+  CodeQL（Python）+ gitleaks（密钥扫描）+ SBOM 生成。
+- 依赖：PC 端**零第三方运行时依赖**（仅 Python 标准库）；Android 仅内置 ZXing core
+  用于应用内扫码（Apache-2.0），不使用 AndroidX / OkHttp。
+  构建期依赖（PyInstaller、Inno Setup、JDK、Android SDK）版本在
+  `RELEASE_CHECKLIST.md` 固定。
+- 发布密钥：不入库、不入包；`.gitignore` 排除 `*.keystore`、`*.jks`、`*.p12`、`*.pfx`。
+- 可复现构建：源码 zip 由 `tools/build_package.py` 按相对路径排序生成，同输入同输出；
+  APK 因签名时间戳不完全可复现，故 F-Droid 采用独立构建（见路线图）。
+
+## 已知限制（不视为漏洞）
+
+1. 同一局域网内的被动监听者可以看到**设备名与 IP**（v2 的 UDP 发现为明文，仅带 HMAC 防篡改，
+   不做加密）。这是可用性与隐私的取舍，已在隐私政策中披露。
+2. 配对二维码包含完整会话凭据，**拍照/截屏泄露等同于泄露会话**。请勿在公开场合展示。
+3. 具备本机管理员权限的攻击者可读取 `%LOCALAPPDATA%` 下的配置与历史——这是操作系统权限模型的
+   边界，不属于本产品可修复范围。
+4. 蓝牙应急通道依赖 Windows SDP 记录，进程重启后需重新开启；这属于平台限制。
+5. 未签名的构建产物会被 SmartScreen 提示，属于预期行为。

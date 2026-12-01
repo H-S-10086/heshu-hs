@@ -1,0 +1,19 @@
+# coverage 配置：供 tools/coverage_gate.py 与手动 `coverage run -m unittest` 共用。
+# 只统计产品源码，测试/基准/工具/Android 不计入分母。
+[run]
+branch = False
+source = .
+omit =
+    tests/*
+    bench/*
+    tools/*
+    android/*
+    setup.py
+
+[report]
+exclude_lines =
+    pragma: no cover
+    if __name__ == .__main__.:
+    raise NotImplementedError
+show_missing = True
+skip_covered = False

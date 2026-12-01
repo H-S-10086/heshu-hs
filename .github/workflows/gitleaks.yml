@@ -1,0 +1,56 @@
+name: Secret Scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "43 4 * * 2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitleaks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gitleaks:
+    name: gitleaks 密钥扫描
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        # 只扫当前提交：旧提交里还留有已废弃的本地开发签名口令字面值，
+        # 全历史扫描会在首次上线时直接变红。等轮换签名口令并清理历史后，
+        # 再把 fetch-depth 改回 0 做全历史扫描。
+        with:
+          fetch-depth: 1
+
+      - name: 运行 gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 可选：在仓库 Secrets 里配置 GITLEAKS_LICENSE 以启用组织版规则集
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+          GITLEAKS_CONFIG: .github/gitleaks.toml
+
+      # 本仓库特有的额外规则：签名材料绝不允许入库。
+      # gitleaks 默认规则覆盖通用密钥，这里补上本项目最容易误提交的几类。
+      - name: 检查签名材料是否被提交
+        shell: bash
+        run: |
+          set -e
+          bad=$(git ls-files | grep -Ei '\.(keystore|jks|p12|pfx|pem|key)$' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::发现签名材料被纳入版本控制："
+            echo "$bad"
+            exit 1
+          fi
+          bad=$(git ls-files | grep -Ei '(^|/)(\.dev_keystore_pass|\.env)$' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::发现本地口令文件被纳入版本控制："
+            echo "$bad"
+            exit 1
+          fi
+          echo "未发现签名材料或口令文件。"

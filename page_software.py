@@ -18,6 +18,7 @@ from tkinter import ttk, simpledialog
 
 from scanner import format_size
 from software_manager import SoftwareManager
+from page_base import bind_tree_keyboard, grade_buttons
 
 
 def build(app, parent):
@@ -72,6 +73,7 @@ class SoftwarePage:
 
         # 切换标签页时懒加载搬家数据
         self.nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+        grade_buttons(self.parent, app.THEME)
 
     # ---------- 标签页 1：已安装软件 ----------
 
@@ -161,8 +163,9 @@ class SoftwarePage:
             (50, 90, 230, 420, 90, 360),
             headings=("选择", "分类", "残留来源", "路径", "大小", "说明"),
             height=13)
-        # 点击第一列切换勾选
+        # 点击第一列切换勾选；D5：空格/回车同样可用
         self.lo_tree.bind("<Button-1>", self._on_leftover_click)
+        bind_tree_keyboard(self.lo_tree, self._toggle_leftover_item)
 
         tk.Label(tab,
                  text="“疑似残留”是通过注册表比对推断的，绿色版/免安装软件可能没有注册表记录，请确认后再删除。",
@@ -418,6 +421,11 @@ class SoftwarePage:
 
     # ==================== 标签页 2 逻辑 ====================
 
+    def _toggle_leftover_item(self, item):
+        """切换单行的勾选标记（鼠标与键盘共用）"""
+        cur = self.lo_tree.set(item, "sel")
+        self.lo_tree.set(item, "sel", "" if cur == "✓" else "✓")
+
     def _on_leftover_click(self, event):
         """点击第一列切换勾选"""
         try:
@@ -426,10 +434,8 @@ class SoftwarePage:
             if self.lo_tree.identify_column(event.x) != "#1":
                 return
             item = self.lo_tree.identify_row(event.y)
-            if not item:
-                return
-            cur = self.lo_tree.set(item, "sel")
-            self.lo_tree.set(item, "sel", "" if cur == "✓" else "✓")
+            if item:
+                self._toggle_leftover_item(item)
         except Exception:
             pass
 

@@ -7,13 +7,53 @@
   3. 重复文件查找（三段式收敛：大小分组 -> 首部哈希 -> 全量哈希）
   4. Treemap 矩形树图布局计算（Squarified 算法，只算坐标，渲染交给 UI）
 
-说明：本模块只做计算，不删除任何文件。
+说明：分析本身只读；delete_files 提供受护栏约束的可恢复删除（回收站/隔离区）。
 """
 
 import os
 import ctypes
 import hashlib
 from collections import defaultdict
+from ctypes import wintypes
+
+import hs_pathguard
+
+
+class _SHFILEOPSTRUCTW(ctypes.Structure):
+    """SHFileOperationW 的参数结构。"""
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("wFunc", wintypes.UINT),
+        ("pFrom", wintypes.LPCWSTR),
+        ("pTo", wintypes.LPCWSTR),
+        ("fFlags", ctypes.c_ushort),
+        ("fAnyOperationsAborted", wintypes.BOOL),
+        ("hNameMappings", ctypes.c_void_p),
+        ("lpszProgressTitle", wintypes.LPCWSTR),
+    ]
+
+
+def _send_to_recycle_bin(paths):
+    """A14：通过 Shell API 移入回收站；返回 (是否成功, 说明)。"""
+    if os.name != "nt":
+        return False, "非 Windows 平台不支持回收站"
+    try:
+        op = _SHFILEOPSTRUCTW()
+        op.hwnd = None
+        op.wFunc = 3                       # FO_DELETE
+        op.pFrom = "\0".join(list(paths)) + "\0\0"
+        op.pTo = None
+        # FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOSOUND
+        op.fFlags = 0x0010 | 0x0040 | 0x0800
+        shell32 = ctypes.windll.shell32
+        shell32.SHFileOperationW.argtypes = [ctypes.POINTER(_SHFILEOPSTRUCTW)]
+        shell32.SHFileOperationW.restype = ctypes.c_int
+        res = shell32.SHFileOperationW(ctypes.byref(op))
+        if res == 0 and not op.fAnyOperationsAborted:
+            return True, "已移入回收站"
+        return False, "SHFileOperationW 返回 %s" % res
+    except Exception as e:
+        return False, "回收站调用失败：%s" % e
 
 from scanner import get_size, format_size
 
@@ -552,24 +592,54 @@ class DiskMapEngine:
 
     # ---------- 删除选定文件（供重复文件界面使用） ----------
 
-    def delete_files(self, paths, keep_first=True):
+    def delete_files(self, paths, keep_first=True, mode="recycle"):
         """
-        删除给定文件。keep_first=True 时每组保留第一个（按路径排序后的第一个）。
+        删除给定文件（A14：默认走回收站，绝不硬删）。
 
-        返回 {"deleted":int,"freed":int,"failed":[(path, reason)]}
+        keep_first 参数保留兼容；mode 支持 "recycle" / "quarantine" / "delete"，
+        其中 "delete" 仅在调用方明确要求时永久删除。所有模式都先过护栏。
+
+        返回 {"deleted","freed","failed","recycled","quarantined"}
         """
         deleted = 0
         freed = 0
         failed = []
-        for p in paths:
+        recycled, quarantined = [], []
+        q = None
+        for p in paths or []:
+            ok, why = hs_pathguard.critical_guard(p)
+            if not ok:
+                failed.append((p, why))
+                continue
+            if not os.path.isfile(p):
+                failed.append((p, "不是可删除的普通文件"))
+                continue
             try:
                 sz = os.path.getsize(p)
-                os.remove(p)
+                if mode == "recycle":
+                    good, msg = _send_to_recycle_bin([p])
+                    if good:
+                        recycled.append(p)
+                    else:
+                        failed.append((p, msg))
+                        continue
+                elif mode == "quarantine":
+                    if q is None:
+                        from hs_safety import Quarantine
+                        q = Quarantine()
+                    q.move(p)
+                    quarantined.append(p)
+                elif mode == "delete":
+                    os.remove(p)
+                else:
+                    failed.append((p, "未知删除模式：" + str(mode)))
+                    continue
                 deleted += 1
                 freed += sz
             except (OSError, PermissionError) as e:
                 failed.append((p, str(e)))
-        return {"deleted": deleted, "freed": freed, "failed": failed}
+        return {"deleted": deleted, "freed": freed, "failed": failed,
+                "recycled": recycled, "quarantined": quarantined}
 
     # ---------- 汇总给主程序表格使用 ----------
 

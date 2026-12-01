@@ -20,12 +20,19 @@ installer_output/
 android/build/
 android/CleanMasterLink.apk
 android/CleanMasterLink.apk.idsig
+android/合枢HS.apk
+android/合枢HS.apk.idsig
+*.apk
+*.idsig
 
-# ===== 签名密钥（绝不入库） =====
+# ===== 签名密钥 =====
+# 仅保留项目内置的固定开发密钥（保证覆盖安装）；其它密钥不入库
 *.keystore
 *.jks
 android/*.keystore
 android/*.jks
+!android/keystore/heshu-dev.jks
+!android/keystore/heshu-dev.pass
 
 # ===== 系统与编辑器 =====
 .DS_Store
@@ -38,3 +45,15 @@ desktop.ini
 # ===== 本地数据 / 日志 =====
 *.log
 *.tmp
+*.db
+*.sqlite
+*.sqlite3
+
+# ===== 发布导出包（tools/build_package.py） =====
+tools_output/
+heshu-hs-src-*.zip
+SHA256SUMS
+
+# ===== 本地开发签名口令（绝不入库/入包） =====
+.dev_keystore_pass
+android/.dev_keystore_pass

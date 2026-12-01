@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """
 网络优化引擎
-负责网络状态检测、测速、DNS 优选、LSP 检查、hosts 管理以及连通性诊断。
+负责网络状态检测、LSP 检查、hosts 管理以及连通性诊断。
 
 设计原则：
 1. 只依赖 Python 3.12 标准库 + 主程序已有的 scanner 模块，绝不引入第三方库（项目用 PyInstaller 单文件打包）。
 2. 不包含任何 tkinter / UI 代码，只做引擎逻辑，进度通过 progress_callback(percent, message) 上报。
 3. 所有系统调用（subprocess / socket / 文件读写）都必须容错，捕获全部常见异常，绝不让异常冒泡。
-4. 绝不伪造测速结果或 DNS 延迟：测不出来就返回失败并说明原因。
+4. 绝不伪造网络检测结果：测不出来就返回失败并说明原因。
 """
 
 import os
@@ -26,53 +26,41 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from scanner import ScanResult, get_size, format_size
+import hs_netguard
 
 
 # ==================== 全局常量 ====================
-
-# 常见浏览器 UA，部分测速源会拒绝无 UA / 非浏览器 UA 的请求
-_USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-               '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36')
 
 # hosts 文件路径
 _HOSTS_PATH = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'),
                            'System32', 'drivers', 'etc', 'hosts')
 
+
+def firewall_guide(port, exe_path=""):
+    """
+    首次启动防火墙引导 API：只返回命令文本，不执行、不提权。
+    主控可在用户确认后用管理员权限执行，或把命令展示给用户手动执行。
+    """
+    return hs_netguard.firewall_guide(port, exe_path)
+
+
+def transfer_security_status(port=0):
+    """链路安全基线：PIN/兼容模式/UDP 发现/防火墙引导，供主控显示"""
+    pin = hs_netguard.get_pin()
+    return {
+        "pin_configured": bool(pin),
+        "bind_address": hs_netguard.bind_address(pin),
+        "udp_discovery": hs_netguard.udp_discovery_allowed(pin),
+        "allow_legacy": hs_netguard.allow_legacy(),
+        "legacy_warning": hs_netguard.legacy_warning(),
+        "firewall": firewall_guide(port) if port else None,
+    }
+
+
 # 各类子进程超时（秒）
 _TIMEOUT_PING = 20       # ping
 _TIMEOUT_NETSH = 15      # netsh / ipconfig 等系统命令
-_TIMEOUT_NSLOOKUP = 10   # nslookup
-_TIMEOUT_SPEED = 30      # 测速（下载为单次读取超时，上传为整次请求超时）
 _TIMEOUT_PS = 20         # PowerShell 查询
-
-# DNS 延迟测量使用的域名（真实解析，避免用不存在域名导致误判）
-_TEST_DOMAINS = ['www.baidu.com', 'www.qq.com']
-
-# 候选公共 DNS（默认列表，带服务商标注）
-_DEFAULT_DNS_CANDIDATES = [
-    {'name': '阿里DNS', 'ip': '223.5.5.5'},
-    {'name': '阿里DNS', 'ip': '223.6.6.6'},
-    {'name': '腾讯DNS(DNSPod)', 'ip': '119.29.29.29'},
-    {'name': '腾讯DNS(DNSPod)', 'ip': '182.254.116.116'},
-    {'name': '114DNS', 'ip': '114.114.114.114'},
-    {'name': '百度DNS', 'ip': '180.76.76.76'},
-    {'name': '国外公共DNS(Google)', 'ip': '8.8.8.8'},
-    {'name': '国外公共DNS(Cloudflare)', 'ip': '1.1.1.1'},
-]
-
-# 下载测速候选地址（逐个尝试，任一成功即可；均为公网大文件/开放测速接口）
-_DOWNLOAD_CANDIDATES = [
-    'https://mirrors.aliyun.com/ubuntu/ls-lR.gz',            # 阿里云镜像，约 38MB
-    'https://mirrors.cloud.tencent.com/ubuntu/ls-lR.gz',     # 腾讯云镜像，约 38MB
-    'https://speed.cloudflare.com/__down?bytes=26214400',    # Cloudflare 开放测速接口，25MB
-]
-
-# 上传测速候选：chunked 流式上传 + 固定长度 POST 回显服务
-_UPLOAD_CANDIDATES = [
-    ('https://speed.cloudflare.com/__up', 'chunked'),
-    ('https://httpbin.org/post', 'fixed'),
-    ('https://postman-echo.com/post', 'fixed'),
-]
 
 # 正则：IPv4 / MAC / IPv6（宽松匹配，仅用于识别，不做严格校验）
 _IP_RE = re.compile(r'\b\d{1,3}(?:\.\d{1,3}){3}\b')
@@ -145,7 +133,7 @@ def _smart_decode(raw):
 
 def _admin_required_msg():
     """统一的管理员权限提示文案"""
-    return "需要管理员权限，请以管理员身份重启本程序后再试"
+    return "需要管理员权限，请确认以管理员身份运行本程序后重试"
 
 
 def _is_private_ip(ip):
@@ -417,8 +405,6 @@ class NetworkEngine:
                 return str(speed) if speed else "未知"
         return "未知"
 
-    # ==================== 网络测速 ====================
-
     def test_ping(self, host="baidu.com", count=4) -> dict:
         """
         真实执行 `ping -n <count> <host>` 并解析中英文输出。
@@ -500,406 +486,6 @@ class NetworkEngine:
                              f'丢包 {loss_txt}')
         self._emit(100, result['message'])
         return result
-
-    def _download_once(self, url, duration):
-        """
-        从单个 URL 流式下载并计时，返回 (字节数, 秒数, 错误信息)。
-        读取到 duration 秒即停止，单次 socket 超时按 _TIMEOUT_SPEED 控制为 10 秒。
-        """
-        t0 = time.perf_counter()
-        total = 0
-        try:
-            req = Request(url, headers={
-                'User-Agent': _USER_AGENT,
-                'Accept': '*/*',
-                'Accept-Encoding': 'identity',
-                'Connection': 'keep-alive',
-            })
-            resp = urlopen(req, timeout=10)
-        except Exception as exc:
-            return 0, 0.0, f'{type(exc).__name__}: {exc}'
-        try:
-            while True:
-                if time.perf_counter() - t0 >= duration:
-                    break
-                try:
-                    chunk = resp.read(262144)
-                except Exception:
-                    break  # 读取中途出错，已下载的字节仍然计入
-                if not chunk:
-                    break  # 文件已下完
-                total += len(chunk)
-        finally:
-            try:
-                resp.close()
-            except Exception:
-                pass
-        return total, time.perf_counter() - t0, ''
-
-    def test_download_speed(self, duration=8) -> dict:
-        """
-        真实下载测速：依次尝试国内镜像与开放测速接口，任一成功即返回结果。
-        返回 {"success":bool, "mbps":float, "bytes":int, "seconds":float, "url":str, "message":str}
-        全部候选失败则 success=False 并汇总失败原因，绝不伪造数值。
-        """
-        result = {"success": False, "mbps": 0.0, "bytes": 0, "seconds": 0.0,
-                  "url": "", "message": ""}
-        try:
-            duration = max(3, min(int(duration), 30))
-        except Exception:
-            duration = 8
-
-        errors = []
-        for idx, url in enumerate(_DOWNLOAD_CANDIDATES):
-            self._emit(10 + idx * 20, f'正在测速第 {idx + 1}/{len(_DOWNLOAD_CANDIDATES)} 个测速源...')
-            total, seconds, error = self._download_once(url, duration)
-            if error:
-                errors.append(f'{url} → {error}')
-                continue
-            if total < 1024 * 1024 or seconds < 0.2:
-                errors.append(f'{url} → 数据量不足（{total} 字节 / {seconds:.2f}s），结果不可靠')
-                continue
-            mbps = total * 8 / seconds / 1_000_000
-            result.update({
-                'success': True,
-                'mbps': round(mbps, 2),
-                'bytes': total,
-                'seconds': round(seconds, 2),
-                'url': url,
-                'message': (f'下载速度 {mbps:.2f} Mbps（{format_size(total)} / {seconds:.2f}s，'
-                            f'测速源 {url}）'),
-            })
-            self._emit(80, result['message'])
-            return result
-
-        result['message'] = ('下载测速失败：所有候选测速源均不可用。'
-                             + ('原因：' + '；'.join(errors[:3]) if errors else ''))
-        return result
-
-    def _upload_chunked(self, url, duration):
-        """
-        chunked 流式上传并计时，返回 (字节数, 秒数, 错误信息)。
-        上传字节在 duration 秒内持续发送，随后正常结束请求并等待服务器响应，
-        因此计时的字节都是服务器真实接收的数据。
-        """
-        parts = urlsplit(url)
-        host = parts.hostname
-        if not host:
-            return 0, 0.0, 'URL 无法解析'
-        path = parts.path or '/'
-        if parts.query:
-            path += '?' + parts.query
-        use_tls = parts.scheme == 'https'
-        total = 0
-        conn = None
-        t0 = time.perf_counter()
-        try:
-            if use_tls:
-                conn = http.client.HTTPSConnection(host, parts.port or 443, timeout=10,
-                                                   context=ssl.create_default_context())
-            else:
-                conn = http.client.HTTPConnection(host, parts.port or 80, timeout=10)
-            conn.putrequest('POST', path)
-            conn.putheader('User-Agent', _USER_AGENT)
-            conn.putheader('Content-Type', 'application/octet-stream')
-            conn.putheader('Transfer-Encoding', 'chunked')
-            conn.endheaders()
-            chunk = b'x' * 262144
-            while time.perf_counter() - t0 < duration and total < 64 * 1024 * 1024:
-                conn.send(b'%x\r\n' % len(chunk) + chunk + b'\r\n')
-                total += len(chunk)
-            conn.send(b'0\r\n\r\n')
-            resp = conn.getresponse()
-            try:
-                resp.read()
-            except Exception:
-                pass
-            return total, time.perf_counter() - t0, ''
-        except Exception as exc:
-            return total, time.perf_counter() - t0, f'{type(exc).__name__}: {exc}'
-        finally:
-            try:
-                if conn is not None:
-                    conn.close()
-            except Exception:
-                pass
-
-    def _upload_fixed(self, url, size_bytes):
-        """
-        固定长度 POST 上传并计时（用于 httpbin / postman-echo 这类回显服务），
-        返回 (字节数, 秒数, 错误信息)。
-        """
-        payload = b'x' * size_bytes
-        t0 = time.perf_counter()
-        try:
-            req = Request(url, data=payload, headers={
-                'User-Agent': _USER_AGENT,
-                'Content-Type': 'application/octet-stream',
-                'Content-Length': str(size_bytes),
-            })
-            resp = urlopen(req, timeout=_TIMEOUT_SPEED)
-            try:
-                resp.read(1024)
-            except Exception:
-                pass
-            return size_bytes, time.perf_counter() - t0, ''
-        except Exception as exc:
-            return size_bytes, time.perf_counter() - t0, f'{type(exc).__name__}: {exc}'
-
-    def test_upload_speed(self, duration=8) -> dict:
-        """
-        上传测速：流式上传到公开测速接口，或 POST 一段数据到回显服务并计时。
-        标准库无法像专业测速工具那样长连接压测，因此结果仅为实测近似值；
-        服务不可达时返回 success=False + "上传测速服务不可用"，绝不伪造数据。
-        返回结构同 test_download_speed。
-        """
-        result = {"success": False, "mbps": 0.0, "bytes": 0, "seconds": 0.0,
-                  "url": "", "message": ""}
-        try:
-            duration = max(3, min(int(duration), 30))
-        except Exception:
-            duration = 8
-        fixed_size = int(max(1, min(8, duration)) * 512 * 1024)  # 1~4MB，控制耗时
-
-        errors = []
-        for idx, (url, kind) in enumerate(_UPLOAD_CANDIDATES):
-            self._emit(20 + idx * 25, f'正在测试上传通道 {idx + 1}/{len(_UPLOAD_CANDIDATES)}...')
-            if kind == 'chunked':
-                total, seconds, error = self._upload_chunked(url, duration)
-            else:
-                total, seconds, error = self._upload_fixed(url, fixed_size)
-            if error:
-                errors.append(f'{url} → {error}')
-                continue
-            if total <= 0 or seconds < 0.3:
-                errors.append(f'{url} → 上传数据量不足或耗时过短，结果不可靠')
-                continue
-            mbps = total * 8 / seconds / 1_000_000
-            result.update({
-                'success': True,
-                'mbps': round(mbps, 2),
-                'bytes': total,
-                'seconds': round(seconds, 2),
-                'url': url,
-                'message': (f'上传速度 {mbps:.2f} Mbps（{format_size(total)} / {seconds:.2f}s，'
-                            f'通道 {url}）'),
-            })
-            self._emit(90, result['message'])
-            return result
-
-        result['message'] = '上传测速服务不可用：' + (
-            '；'.join(errors[:3]) if errors else '所有候选服务器均不可达')
-        return result
-
-    # ==================== DNS 优选 ====================
-
-    def _measure_one_dns(self, dns_ip):
-        """
-        用 `nslookup <domain> <dns_ip>` 逐个域名真实测量解析耗时（毫秒）。
-        返回 (平均耗时或 None, 成功域名数, 失败原因列表)。
-        """
-        costs = []
-        failures = []
-        for domain in _TEST_DOMAINS:
-            t0 = time.perf_counter()
-            rc, out, err = self._run(['nslookup', domain, dns_ip], timeout=_TIMEOUT_NSLOOKUP)
-            elapsed_ms = (time.perf_counter() - t0) * 1000
-            text = f'{out}\n{err}'
-            if self._nslookup_has_answer(text):
-                costs.append(elapsed_ms)
-            else:
-                low = text.lower()
-                if 'timed' in low or '超时' in text:
-                    failures.append(f'{domain}: 请求超时')
-                elif "can't find" in low or '找不到' in text:
-                    failures.append(f'{domain}: 无解析结果')
-                elif not text.strip():
-                    failures.append(f'{domain}: 无输出（rc={rc}）')
-                else:
-                    failures.append(f'{domain}: 未获得解析结果')
-        if not costs:
-            return None, 0, failures
-        return round(sum(costs) / len(costs), 1), len(costs), failures
-
-    @staticmethod
-    def _nslookup_has_answer(text):
-        """
-        判断 nslookup 输出中是否存在真实解析结果。
-        跳过开头 "服务器/Server + Address" 段落（那里的地址是 DNS 服务器本身），
-        只看空行之后的应答段，避免把服务器地址误判为解析成功。
-        """
-        if not text:
-            return False
-        parts = re.split(r'\r?\n\s*\r?\n', text, maxsplit=1)
-        tail = parts[1] if len(parts) > 1 else ''
-        if not tail.strip():
-            return False
-        low = tail.lower()
-        for bad in ("can't find", 'timed', 'non-existent', 'no servers could be reached',
-                    '找不到', '超时', '不存在', '不可达', 'unreachable'):
-            if bad in low or bad in tail:
-                return False
-        return bool(_IP_RE.search(tail) or _IPV6_RE.search(tail))
-
-    def measure_dns_servers(self, candidates=None) -> list:
-        """
-        测量一批公共 DNS 的真实解析延迟，返回：
-        [{"name": 服务商, "ip": "223.5.5.5", "dns": "223.5.5.5",
-          "avg_ms": float或None, "success": bool, "score": 分数}]
-        按 avg_ms 升序排列，失败项排在最后（avg_ms=None）。
-        测量方式：对每个 DNS 用 nslookup 真实解析 2 个常见域名并取平均耗时；
-        多个 DNS 并发测量以控制总耗时；测不到就 success=False，绝不编造延迟。
-        """
-        if candidates is None:
-            candidates = _DEFAULT_DNS_CANDIDATES
-        norm = []
-        for item in candidates:
-            if isinstance(item, dict):
-                ip = str(item.get('ip', '')).strip()
-                name = str(item.get('name', '') or ip)
-            else:
-                ip = str(item).strip()
-                name = ip
-                for c in _DEFAULT_DNS_CANDIDATES:
-                    if c['ip'] == ip:
-                        name = c['name']
-                        break
-            if not _IP_RE.fullmatch(ip):
-                continue
-            norm.append({'name': name, 'ip': ip})
-        if not norm:
-            return []
-
-        results = [None] * len(norm)
-        lock = threading.Lock()
-        done = [0]
-
-        def worker(idx, item):
-            try:
-                avg, ok_count, failures = self._measure_one_dns(item['ip'])
-            except Exception as exc:
-                avg, ok_count, failures = None, 0, [f'{type(exc).__name__}: {exc}']
-            entry = {
-                'name': item['name'], 'ip': item['ip'], 'dns': item['ip'],
-                'avg_ms': avg, 'success': avg is not None,
-                'score': round(max(0.0, 100.0 - (avg or 0) / 4.0), 1) if avg is not None else 0,
-                'domains_tested': ok_count,
-                'detail': '' if avg is not None else ('；'.join(failures[:2]) or '测量失败'),
-            }
-            with lock:
-                results[idx] = entry
-                done[0] += 1
-                self._emit(min(95, 10 + done[0] * 80 // len(norm)),
-                           f'DNS 延迟测量进度 {done[0]}/{len(norm)}')
-
-        threads = []
-        for i, item in enumerate(norm):
-            t = threading.Thread(target=worker, args=(i, item), daemon=True)
-            threads.append(t)
-            t.start()
-        # 单个 DNS 需依次解析若干个域名，单个 nslookup 超时 10 秒，因此整体等待时间按
-        # 域名数量放宽，避免个别不可用 DNS 卡住时其它结果无法返回
-        deadline = time.time() + _TIMEOUT_NSLOOKUP * len(_TEST_DOMAINS) + 5
-        for t in threads:
-            remain = max(0.1, deadline - time.time())
-            t.join(timeout=remain)
-
-        out = []
-        for i, res in enumerate(results):
-            if res is None:
-                res = {'name': norm[i]['name'], 'ip': norm[i]['ip'], 'dns': norm[i]['ip'],
-                       'avg_ms': None, 'success': False, 'score': 0,
-                       'domains_tested': 0, 'detail': '测量超时未返回结果'}
-            out.append(res)
-        out.sort(key=lambda x: (x['avg_ms'] is None, x['avg_ms'] if x['avg_ms'] is not None else 0))
-        best = next((x for x in out if x['success']), None)
-        if best:
-            self._emit(100, f'DNS 测量完成，最快：{best["name"]} {best["ip"]} {best["avg_ms"]:.0f}ms')
-        else:
-            self._emit(100, 'DNS 测量完成，但没有任何候选 DNS 可用')
-        return out
-
-    # ==================== DNS 设置 ====================
-
-    def _resolve_adapter(self, adapter_name):
-        """获取用于 netsh 的网卡名，未指定时从当前活动网卡推断"""
-        if adapter_name and str(adapter_name).strip():
-            return str(adapter_name).strip()
-        info = self.get_network_info()
-        return info.get('adapter', '') or ''
-
-    def set_dns_servers(self, dns_list, adapter_name=None):
-        """
-        使用 netsh 设置静态 DNS：
-          netsh interface ip set dns name="<网卡名>" static <ip> primary
-          netsh interface ip add dns name="<网卡名>" <ip2> index=2
-        需要管理员权限，权限不足返回 (False, "需要管理员权限，请以管理员身份重启")。
-        返回 (是否成功, 可读中文信息)；全程真实执行命令，不伪造结果。
-        """
-        try:
-            ips = [str(ip).strip() for ip in (dns_list or []) if _IP_RE.fullmatch(str(ip).strip())]
-        except Exception:
-            ips = []
-        if not ips:
-            return False, "未提供有效的 DNS 地址，请检查输入格式（例如 223.5.5.5）"
-        if len(ips) > 4:
-            return False, "DNS 地址最多支持 4 个，请减少后再试"
-        if not _is_admin():
-            return False, _admin_required_msg()
-        name = self._resolve_adapter(adapter_name)
-        if not name:
-            return False, "未能识别当前活动网卡，请手动指定网卡名称后再试"
-
-        commands = []
-        first_ip = ips[0]
-        commands.append((['netsh', 'interface', 'ip', 'set', 'dns', f'name={name}',
-                          'static', first_ip, 'primary'], first_ip))
-        for index, ip in enumerate(ips[1:], start=2):
-            commands.append((['netsh', 'interface', 'ip', 'add', 'dns', f'name={name}',
-                              ip, f'index={index}'], ip))
-
-        done = []
-        for cmd, ip in commands:
-            rc, out, err = self._run(cmd, timeout=_TIMEOUT_NETSH)
-            text = f'{out}\n{err}'.strip()
-            if rc != 0:
-                return False, (f'设置 DNS 失败（{ip}）：'
-                               f'{self._cmd_error_text(rc, out, err)}；已完成 {done or "无"}')
-            done.append(ip)
-        return True, (f'已将网卡「{name}」的 DNS 设置为 {"、".join(ips)}，'
-                      f'建议刷新 DNS 缓存后生效')
-
-    def reset_dns_servers(self, adapter_name=None):
-        """
-        恢复网卡 DNS 为自动获取（DHCP）：
-          netsh interface ip set dns name="<网卡名>" source=dhcp
-        需要管理员权限。返回 (是否成功, 可读中文信息)。
-        """
-        if not _is_admin():
-            return False, _admin_required_msg()
-        name = self._resolve_adapter(adapter_name)
-        if not name:
-            return False, "未能识别当前活动网卡，请手动指定网卡名称后再试"
-        cmd = ['netsh', 'interface', 'ip', 'set', 'dns', f'name={name}', 'source=dhcp']
-        rc, out, err = self._run(cmd, timeout=_TIMEOUT_NETSH)
-        if rc != 0:
-            return False, f'恢复自动获取 DNS 失败：{self._cmd_error_text(rc, out, err)}'
-        return True, f'网卡「{name}」的 DNS 已恢复为自动获取（DHCP）'
-
-    def flush_dns_cache(self) -> bool:
-        """执行 `ipconfig /flushdns` 刷新 DNS 解析缓存，返回是否成功"""
-        self._emit(50, '正在刷新 DNS 解析缓存...')
-        rc, out, err = self._run(['ipconfig', '/flushdns'], timeout=_TIMEOUT_NETSH)
-        text = f'{out}\n{err}'.strip()
-        low = text.lower()
-        if rc != 0:
-            return False
-        ok = ('successfully flushed' in low or '成功刷新' in text
-              or '已刷新' in text or 'flush' in low and 'fail' not in low and '失败' not in text)
-        bad = ('failed' in low or '失败' in text or 'denied' in low or '拒绝' in text)
-        return bool(ok and not bad)
-
-    # ==================== LSP 检查与修复 ====================
 
     def check_lsp(self) -> dict:
         """
@@ -1206,7 +792,7 @@ class NetworkEngine:
         else:
             results.append({
                 'step': '检查DNS解析', 'result': '异常',
-                'detail': f'域名解析失败：{error or "未返回任何地址"}，可尝试使用 DNS 优选或刷新 DNS 缓存',
+                'detail': f'域名解析失败：{error or "未返回任何地址"}，可尝试刷新 DNS 缓存',
             })
 
         # 4) 外网是否可达
@@ -1317,47 +903,6 @@ class NetworkEngine:
                              "重置 LSP 可清理异常协议链（需管理员权限并重启电脑，"
                              "部分安全/加速软件可能需要重装）。"),
             ))
-
-        # ---- 3) DNS 优选 ----
-        self._emit(60, '正在测量当前 DNS 与候选公共 DNS 的解析延迟...')
-        try:
-            info = self.get_network_info()
-            current_dns = list(info.get('dns_servers') or [])
-            candidates = [{'name': f'当前DNS {ip}', 'ip': ip} for ip in current_dns[:2]]
-            for ip in ('223.5.5.5', '119.29.29.29', '114.114.114.114'):
-                if ip not in current_dns:
-                    candidates.append({'name': '候选公共DNS', 'ip': ip})
-            measured = self.measure_dns_servers(candidates) if candidates else []
-            ok_items = [m for m in measured if m.get('success')]
-            current_ok = [m for m in ok_items if str(m.get('name', '')).startswith('当前DNS')]
-            best_ok = next((m for m in ok_items if not str(m.get('name', '')).startswith('当前DNS')), None)
-            if current_ok and best_ok:
-                cur_avg = current_ok[0]['avg_ms']
-                best_avg = best_ok['avg_ms']
-                # 只有候选 DNS 明显更快（至少快 20%）才提示，
-                # 否则可能出现"建议切换到更慢的 DNS"的误导结论
-                if best_avg < cur_avg * 0.8:
-                    gain = (1 - best_avg / cur_avg) * 100 if cur_avg > 0 else 0
-                    results.append(ScanResult(
-                        category="网络优化",
-                        source="DNS配置可优化",
-                        path=f"网络适配器: {info.get('adapter', '未知')}",
-                        size=get_size(f"网络适配器: {info.get('adapter', '未知')}"),
-                        description=(f"当前 DNS（{current_ok[0]['ip']}）平均解析 {cur_avg:.0f}ms，"
-                                     f"而 {best_ok['ip']} 仅 {best_avg:.0f}ms（约快 {gain:.0f}%），"
-                                     "建议改用更快的公共 DNS（DNS 优选）以提升网页打开速度。"),
-                    ))
-            elif not current_ok and best_ok:
-                results.append(ScanResult(
-                    category="网络优化",
-                    source="DNS配置异常",
-                    path=f"网络适配器: {info.get('adapter', '未知')}",
-                    size=get_size(f"网络适配器: {info.get('adapter', '未知')}"),
-                    description=("当前配置的 DNS 服务器均未能正常响应解析请求，"
-                                 "建议切换到可用的公共 DNS（如 223.5.5.5）后刷新缓存。"),
-                ))
-        except Exception as exc:
-            self._emit(80, f'DNS 优选检查失败：{type(exc).__name__}: {exc}')
 
         self._emit(100, f'网络优化检查完成，发现 {len(results)} 项可优化问题')
         return results

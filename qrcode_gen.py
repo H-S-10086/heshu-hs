@@ -20,6 +20,96 @@
 """
 
 import re
+import urllib.parse
+
+
+# ---------------------------------------------------------------------------
+# v2 配对 deep link 构造（与 PROTOCOL_V2_SPEC.md 第 1 节逐字一致）
+# ---------------------------------------------------------------------------
+
+def _b64_arg(value):
+    """接受 b64url 字符串或原始 bytes；bytes 自动编码"""
+    if isinstance(value, (bytes, bytearray)):
+        from hs_crypto import b64url_encode
+        return b64url_encode(bytes(value))
+    return str(value or "")
+
+
+def pairing_v2_deeplink(ip, port, code, name, token="", key="", nonce="",
+                        udp_secret="", kind="wifi", mac="",
+                        ssid="", pwd=""):
+    """
+    构造 v2 配对链接，供主控/页面生成二维码。
+
+    Wi-Fi:  cmlink://pair?ip=&port=&code=&name=&v=2&t=&k=&n=&u=
+    蓝牙:   cmlink://bt?mac=&token=&name=&v=2&k=&n=&u=
+    token/key/nonce/udp_secret 为 b64url 字符串（或原始 bytes）。
+    ssid/pwd 非空时带上 PC 热点凭据，App 扫码后可先自动加入热点再连接。
+    不打印、不落盘、不记录日志：链接本身即凭据。
+    """
+    if kind == "bt":
+        pairs = [
+            ("mac", str(mac or "")),
+            ("token", _b64_arg(token)),
+            ("name", str(name or "")),
+            ("v", "2"),
+            ("k", _b64_arg(key)),
+            ("n", _b64_arg(nonce)),
+            ("u", _b64_arg(udp_secret)),
+        ]
+        return "cmlink://bt?" + urllib.parse.urlencode(
+            pairs, quote_via=urllib.parse.quote, safe="")
+
+    pairs = [
+        ("ip", str(ip or "")),
+        ("port", str(int(port))),
+        ("code", str(code or "")),
+        ("name", str(name or "")),
+        ("v", "2"),
+        ("t", _b64_arg(token)),
+        ("k", _b64_arg(key)),
+        ("n", _b64_arg(nonce)),
+        ("u", _b64_arg(udp_secret)),
+    ]
+    if ssid:
+        pairs.append(("ssid", str(ssid)))
+    if pwd:
+        pairs.append(("pwd", str(pwd)))
+    return "cmlink://pair?" + urllib.parse.urlencode(
+        pairs, quote_via=urllib.parse.quote, safe="")
+
+
+def pairing_v2_bt_deeplink(mac, token, name, key="", nonce="", udp_secret=""):
+    """蓝牙 v2 链接的语义化别名"""
+    return pairing_v2_deeplink("", 0, "", name, token, key, nonce,
+                               udp_secret, kind="bt", mac=mac)
+
+
+def pairing_browser_qr(ip, port, code, token="", key="", nonce="",
+                       udp_secret="", pin=""):
+    """
+    生成「一个二维码同时给浏览器和 App 用」的地址。
+
+    手机相机/浏览器扫码：打开正常网页（# 之后不会发给服务器）。
+    App 内置扫码：识别 #hs? 片段后按 v2 配对信息直接连接。
+    pin 非空时写进 # 片段：跨网络扫码的浏览器会自动用它登录，不弹访问码框。
+    """
+    pairs = [
+        ("v", "2"),
+        ("code", str(code or "")),
+        ("t", _b64_arg(token)),
+        ("k", _b64_arg(key)),
+        ("n", _b64_arg(nonce)),
+        ("u", _b64_arg(udp_secret)),
+    ]
+    if pin:
+        pairs.append(("pin", str(pin)))
+    frag = urllib.parse.urlencode(pairs, quote_via=urllib.parse.quote, safe="")
+    host = str(ip)
+    if ":" in host and not host.startswith("["):
+        host = "[" + host + "]"
+    return "http://%s:%d/#hs?%s" % (host, int(port), frag)
+
 
 # ---------------------------------------------------------------------------
 # 常量与数据表

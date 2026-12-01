@@ -98,6 +98,22 @@ def _extract_paths(text):
     return out
 
 
+def _safe_install_location(loc, guard=None):
+    """A10：force_uninstall 删除安装目录前的合法性校验。"""
+    import hs_pathguard
+    if not loc or not isinstance(loc, str):
+        return False, "未提供安装目录"
+    ok, why = (guard or hs_pathguard.critical_guard)(loc)
+    if not ok:
+        return False, why
+    n = hs_pathguard.norm(loc)
+    drive, tail = os.path.splitdrive(n)
+    parts = [x for x in tail.split(os.sep) if x]
+    if len(parts) < 2:
+        return False, "拒绝盘符下的浅层目录或盘符根"
+    return True, ""
+
+
 def _normalize_name(name):
     """
     归一化名称用于模糊匹配：去掉括号补充说明、去掉空格/连字符/点。
@@ -123,6 +139,7 @@ class SoftwareManager:
     def __init__(self, progress_callback=None):
         self.progress_callback = progress_callback
         self._stop = False
+        self.last_ghost_backup = ""
 
     def _emit(self, percent, message):
         if self.progress_callback:
@@ -238,6 +255,10 @@ class SoftwareManager:
         if not cmd:
             return False, "该软件未提供卸载命令，请到「控制面板 > 程序和功能」中卸载"
 
+        # 卸载命令来自注册表，拒绝把 shell 控制符带进 shell=True
+        if any(ch in cmd for ch in "\r\n&|<>^"):
+            return False, "卸载命令包含可疑字符，已拒绝执行"
+
         # MsiExec 静默参数补全
         if cmd.lower().startswith("msiexec") and quiet and "/q" not in cmd.lower():
             cmd = cmd + " /qn /norestart"
@@ -270,16 +291,20 @@ class SoftwareManager:
         except Exception as e:
             errors.append(f"注册表删除失败：{e}")
 
-        # 2) 删除安装目录
+        # 2) 删除安装目录（A10：盘符根 / 系统目录 / 用户根 / junction 一律拒绝）
         loc = software.get("install_location", "")
         if loc and os.path.isdir(loc):
-            try:
-                # 先去掉只读属性
-                _run(["attrib", "-r", "-h", "-s", "/s", "/d", loc], timeout=120)
-                shutil.rmtree(loc, ignore_errors=False)
-                removed.append(f"安装目录({loc})")
-            except Exception as e:
-                errors.append(f"目录删除失败：{e}")
+            ok, why = _safe_install_location(loc)
+            if not ok:
+                errors.append(f"安装目录校验失败，已跳过：{why}")
+            else:
+                try:
+                    # 先去掉只读属性
+                    _run(["attrib", "-r", "-h", "-s", "/s", "/d", loc], timeout=120)
+                    shutil.rmtree(loc, ignore_errors=False)
+                    removed.append(f"安装目录({loc})")
+                except Exception as e:
+                    errors.append(f"目录删除失败：{e}")
 
         if removed:
             msg = "已强制移除：" + "、".join(removed)
@@ -729,11 +754,26 @@ class SoftwareManager:
         self._emit(100, f"软件残留扫描完成，共 {len(results)} 项")
         return results
 
-    def clean_ghost_registry_entries(self, items):
+    def clean_ghost_registry_entries(self, items, backup=True):
         """
         清理失效的软件注册记录（只删除注册表项，不动文件）。
         items 为 scan_ghost_software 返回的子集。
+        A7：默认先严格备份注册表；备份失败即中止，不删任何键。
+        返回 (删除数, 失败列表) 保持旧签名；备份路径见 self.last_ghost_backup。
         """
+        if backup and items:
+            try:
+                from registry_cleaner import RegistryEngine
+                ok, info = RegistryEngine().backup_registry(strict=True)
+                if not ok:
+                    reason = "注册表备份失败，已中止删除：" + str(info)
+                    return 0, [(getattr(it, "path", str(it)), reason)
+                               for it in items]
+                self.last_ghost_backup = info
+            except Exception as e:
+                reason = "注册表备份异常，已中止删除：" + str(e)
+                return 0, [(getattr(it, "path", str(it)), reason)
+                           for it in items]
         deleted = 0
         failed = []
         for it in items:

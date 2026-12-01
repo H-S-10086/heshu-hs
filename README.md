@@ -1,206 +1,392 @@
 # 合枢 HS
 
-> 一机中枢，设备无界。
+**一台电脑，一部手机，一个中枢。** 合枢 HS 是开源的 Windows 清理 + 设备协同工具：
+清理系统垃圾时告诉你**每个文件为什么能被删、删了会怎样**，并把手机变成电脑的剪贴板、
+通知中心与麦克风。
 
-**合枢 HS** 是一款面向 Windows 的电脑清理与设备互联工具：既能扫描并清理系统垃圾、排查硬件与网络问题，也能把电脑变成手机的文件 / 文字中转站。手机端提供原生 Android App，在同一 Wi-Fi 下通过「设备列表 + 双方确认」建立连接；不在同一网络时可使用手动地址 + 配对码。
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%C2%B7%20Android%207%2B-0078D4)](#安装)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB)](https://www.python.org/)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue)](LICENSE)
+[![Telemetry](https://img.shields.io/badge/Telemetry-none-brightgreen)](PRIVACY.md)
+[![Tests](https://img.shields.io/badge/tests-unittest-informational)](tests/)
 
-![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D4)
-![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB)
-![Android](https://img.shields.io/badge/Android-7.0%2B-3DDC84)
-![License](https://img.shields.io/badge/License-MIT-green)
+当前版本：**电脑端 3.0.0 / Android 3.0.0（versionCode 17）**
 
 ---
 
-## 下载安装
+## 目录
 
-前往 [Releases](https://github.com/H-S-10086/heshu-hs/releases/latest) 下载最新版：
+- [30 秒了解它](#30-秒了解它)
+- [为什么开源](#为什么开源)
+- [和 CCleaner / 360 有什么不同](#和-ccleaner--360-有什么不同)
+- [安装](#安装)
+- [安全承诺](#安全承诺)
+- [截图](#截图)
+- [架构](#架构)
+- [路线图](#路线图)
+- [参与贡献](#参与贡献)
+- [升级与兼容性](#升级与兼容性)
+- [许可证](#许可证)
 
-| 平台 | 文件 | 说明 |
+---
+
+## 30 秒了解它
+
+**场景一：C 盘红了**
+
+```
+你：点"扫描" → 3 秒后列出 4.2 GB
+     ├─ Windows 更新残留   1.8 GB   [低风险] 建议清理
+     ├─ 浏览器缓存         0.9 GB   [低风险] 建议清理 · 会退出登录状态
+     ├─ 微信视频缓存       1.1 GB   [中风险] 默认不勾选 · 影响历史视频查看
+     └─ 某游戏日志         0.4 GB   [低风险] 建议清理
+你：勾选前两项 → "清理" → 2.7 GB 释放，其余跳过
+你：后悔了？「撤销上次清理」→ 按批次还原（隔离区默认开启，保留 7 天）
+```
+
+关键点不是"能扫出多少垃圾"，而是**每一项都标注了来源、风险等级与后果**，
+中高风险默认不勾选；必要时删错了还能整批还原。
+
+**场景二：手机在另一个房间**
+
+```
+手机复制一段地址  → 电脑 Ctrl+V 直接粘贴
+手机收到验证码    → 电脑右下角弹出，可直接回复
+手机当会议麦克风  → 电脑选"手机麦克风"，音频实时送达，不落盘
+手机发文件到电脑  → 拖进去，走局域网直连，不经过任何服务器
+```
+
+> **Demo GIF 位**（`docs/assets/demo.gif`，约 8 秒：扫描 → 勾选 → 清理 → 撤销）。
+> 录制脚本见 `docs/assets/README.md`；GIF 未合入前，可先按 [快速开始](#从源码运行) 本地跑一遍。
+
+---
+
+## 为什么开源
+
+清理软件是**权限最高、最难验证**的一类桌面软件：它能删你的文件、能读你的注册表、
+能在后台常驻。闭源产品要求你"信我"，而这个领域的商业史恰好证明这种信任经常被辜负
+（捆绑安装、静默改主页、把用户数据当资产）。
+
+开源不是为了"显得高尚"，而是解决三个具体问题：
+
+1. **可审计的删除逻辑**。`hs_pathguard.py` 里每一行路径校验你都能读；
+   `hs_cleancore.py` 里删了什么、跳过什么、为什么跳过，都有代码可查。
+   你不必相信我们的宣传，你可以读代码。
+2. **可验证的隐私承诺**。零遥测不是写在官网上的标语，而是"仓库里没有任何上报代码"。
+   任何人都能 `grep` 验证。
+3. **可持续的维护**。闭源产品的免费版通常靠广告或捆绑变现，最终走向"制造焦虑 → 卖会员"。
+   Apache-2.0 让"分叉"成为真实的退出选项：如果维护者跑偏，社区可以带走代码。
+
+我们也不假装开源能解决一切：它不能保证代码没 bug，不能保证维护者永远有空。
+所以配套写了 [GOVERNANCE.md](GOVERNANCE.md)（决策规则）与
+[ROADMAP.md](ROADMAP.md)（不做什么），把"人"的风险也摊开讲。
+
+---
+
+## 和 CCleaner / 360 有什么不同
+
+| 维度 | 合枢 HS | CCleaner | 360 安全卫士 |
+| --- | --- | --- | --- |
+| 源码 | ✅ Apache-2.0 全量开源 | ❌ 闭源 | ❌ 闭源 |
+| 遥测 | ✅ 零遥测（默认且无法开启） | ⚠️ 默认开启，需手动关 | ❌ 大量上报 |
+| 广告 / 推广 | ✅ 无 | ⚠️ 免费版有推广 | ❌ 弹窗、资讯流、软件推荐 |
+| 捆绑安装 | ✅ 安装包只含主程序 + APK | ⚠️ 历史上有捆绑争议 | ❌ 常见全家桶 |
+| 清理可撤销 | ✅ 隔离区还原 + 批次清单 | ⚠️ 部分（回收站） | ❌ 通常不可 |
+| 中高风险默认不勾选 | ✅ 强制 | ❌ | ❌ |
+| 被占用文件 | ✅ 跳过并逐项说明原因 | ❌ 常强删或静默失败 | ❌ 常强删 |
+| 手机 ↔ 电脑协同 | ✅ 剪贴板/通知/文件/麦克风 | ❌ | ⚠️ 需登录账号 + 云端 |
+| 账号体系 | ✅ 不需要 | ⚠️ 部分功能需要 | ❌ 强依赖 |
+| 数据是否离开设备 | ✅ 否（局域网直连） | ⚠️ 部分功能上云 | ❌ 大量上云 |
+| 安全功能是否收费 | ✅ 永久免费 | ⚠️ 部分付费 | ⚠️ 部分付费 |
+
+> 对比基于各产品 2026 年公开的默认配置与官方文档；如与你的观察不符，欢迎提 Issue 指正，
+> 我们会更新表格而不是删掉它。
+
+**我们不主张"我们更干净所以一定更好"**：CCleaner 的规则库更全，360 的国内软件适配更细。
+合枢 HS 的取舍是：**宁可不清理，也不误删；宁可少功能，也不加广告**。
+
+---
+
+## 安装
+
+### 方式一：Microsoft Store（推荐，自动更新）
+
+> 商店上架进行中（见 [ROADMAP.md](ROADMAP.md) P4）。上架后此处会给出直达链接，
+> 应用 ID 与签名指纹会同步写入 [SECURITY.md](SECURITY.md)。
+
+### 方式二：winget
+
+```powershell
+winget install H-S-10086.HeShuHS
+```
+
+清单提交至 [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs)；
+未合并前可从 Release 附件下载 `H-S-10086.HeShuHS.yaml`，用
+`winget install --manifest <清单所在目录>` 本地安装。
+
+### 方式三：Scoop
+
+```powershell
+scoop bucket add heshu https://github.com/H-S-10086/scoop-bucket
+scoop install heshu/hs
+```
+
+> bucket 与清单随 3.0 发布同步建立；尚未生效前请用 GitHub Releases 或安装包。
+
+### 方式四：GitHub Releases（手动）
+
+1. 打开 [Releases](https://github.com/H-S-10086/heshu-hs/releases/latest)，
+   下载 `合枢HS_安装包.exe` 与 `SHA256SUMS`。
+2. 校验（强烈建议）：
+
+   ```powershell
+   Get-FileHash .\合枢HS_安装包.exe -Algorithm SHA256
+   # 与 SHA256SUMS 中的值比对
+   ```
+
+3. 双击安装。安装器与程序都需要管理员权限（写入 Program Files、执行系统级清理）；程序启动时由 UAC 提权，系统级功能直接可用。安装器会自动卸载旧名版本「C盘清理大师」后再安装，并写入 `合枢HS 局域网互传` 防火墙放行规则（卸载时删除）。
+4. 手机端：安装包内已附带 `合枢HS.apk`（安装目录下），也可从同一 Release 单独下载。
+5. 手机与电脑连同一 Wi-Fi：电脑「🔗 设备协同」→「开启全部服务」，手机 App 点
+   「📷 扫码连接电脑」扫二维码，或在「自动发现」里选中电脑。同一局域网免访问码。
+
+### 方式五：免安装（拷贝整个程序文件夹）
+
+```powershell
+# 从安装目录或源码构建产物中拷贝整个 合枢HS 文件夹（含 _internal），不要只拷 exe
+.\合枢HS\合枢HS.exe
+```
+
+双击即可运行，适合放 U 盘。注意两点：
+
+- **配置仍写在 `%LOCALAPPDATA%\HeShuHS`**（不是程序目录），这样换目录或升级都不会丢配置；
+- 不会注册右键菜单、不会创建计划任务，其余功能与安装版一致；
+- 手机互联需要放行防火墙：首次运行时 Windows 询问请选"允许专用网络"，或手动为
+  `合枢HS.exe` 放行 TCP/UDP 入站（安装版会自动写入规则）。
+
+### 从源码运行
+
+```powershell
+git clone https://github.com/H-S-10086/heshu-hs.git
+cd heshu-hs
+python main.py            # 仅需 Python 3.10+，零第三方运行时依赖
+```
+
+构建与打包见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+---
+
+## 安全承诺
+
+这四条是**产品约束**，写在治理文件里，改它们需要走 L3 级 RFC（见 [GOVERNANCE.md](GOVERNANCE.md)）：
+
+1. **无广告**。不弹窗、不推资讯、不做"软件推荐"。安装包里没有广告 SDK；
+   唯一的第三方库是 Android 扫码用的 ZXing core（Apache-2.0，见
+   `android/libs/README.txt`）。
+2. **无捆绑**。安装包只包含主程序与配套 APK；不静默安装、不改浏览器主页、
+   不修改 DNS、不添加计划任务以外的自启动项（且计划任务由你主动创建）。
+3. **不卖数据**。零遥测、零账号、零云端中转。你的文件不离开你的设备，
+   连"匿名统计"都没有——详见 [PRIVACY.md](PRIVACY.md)。
+4. **安全功能不付费**。漏洞修复、签名验证、路径护栏、撤销、隐私开关永久免费，
+   不存在"付费才能关闭上报"这类设计。
+
+此外：
+
+- 所有删除可预览并生成审计清单；开启隔离区后可按批次还原（默认保留 7 天）；
+- 中高风险项默认不勾选，且需二次确认；
+- 发布产物提供 `SHA256SUMS` 与 SBOM，可选 Authenticode 签名（见 [SECURITY.md](SECURITY.md)）。
+
+---
+
+## 截图
+
+| 位置 | 文件 | 说明 |
 | --- | --- | --- |
-| Windows 10/11 | [HeShu-HS-Setup-2.1.0.exe](https://github.com/H-S-10086/heshu-hs/releases/download/v2.1.0/HeShu-HS-Setup-2.1.0.exe) | 电脑端安装包（内部已附带手机 APK） |
-| Android 7.0+ | [CleanMasterLink.apk](https://github.com/H-S-10086/heshu-hs/releases/download/v2.1.0/CleanMasterLink.apk) | 手机 App 1.8.2，覆盖安装即可 |
+| 主界面 · 扫描结果 | `docs/assets/screenshot-scan.png` | 分项列出垃圾来源、大小、风险等级 |
+| 清理确认 | `docs/assets/screenshot-confirm.png` | 逐项说明"删了会怎样"，可取消单项 |
+| 撤销上次清理 | `docs/assets/screenshot-undo.png` | 按批次还原，显示剩余保留天数 |
+| 设备协同 | `docs/assets/screenshot-link.png` | 二维码配对 + 已配对设备列表 |
+| 手机端会话 | `docs/assets/screenshot-android.png` | 会话气泡，按设备名区分来源 |
+| 深色主题 | `docs/assets/screenshot-dark.png` | 跟随系统 / 手动切换 |
 
-安装步骤：
-
-1. 双击 Windows 安装包完成安装，从开始菜单启动「合枢 HS」。
-2. 把 APK 传到手机安装（数据线、网盘或电脑端「手机互传」都可以）。
-3. 电脑打开「设备协同」→「开启协同服务」；手机打开 App →「搜索设备」→ 选择电脑 → 在电脑上点「允许」。
-
-SHA-256 校验值：
-
-- `HeShu-HS-Setup-2.1.0.exe`：`47ab4edcb768c5fb60b51631e2292ce130aa6a722dab58f17b8a3aca2f108413`
-- `CleanMasterLink.apk`：`4cd44f56af416858a2f83a8e465678eca1290845cc2c027d5e83b944e5ca1d71`
+> 截图位暂为空占位。贡献截图请遵循 `docs/assets/README.md` 的规范
+> （1280×800、不含真实路径与 token、系统语言统一为简体中文）。
 
 ---
-
-## 功能特性
-
-### 电脑端（Python + tkinter）
-
-- **垃圾清理**：常规垃圾、深度清理、系统大文件、微信 / QQ 专清、隐私清理，每项标注来源，支持白名单与清理前还原点。
-- **系统维护**：注册表清理、启动项管理、软件卸载与安装包压缩、大文件搬家、磁盘碎片整理、虚拟内存转移、弹窗拦截、驱动与虚拟设备诊断。
-- **系统信息**：硬件总览、实时占用与温度、硬盘健康（SMART / TRIM）、网络测速与连通性诊断。
-- **设备互联**：PC ↔ 手机双向文字与文件、手机之间经电脑中转互发、多台手机同时连接、实时麦克风、剪贴板同步、通知转发。
-
-### 手机端（原生 Android）
-
-- 微信式会话气泡，按设备名区分「我 / 💻 电脑 / 📱 其它设备」。
-- 长文本输入支持内部滚动与全屏编辑。
-- 同一 Wi-Fi 自动发现电脑，选中后由电脑确认再连接。
-- 电脑请求连接时手机弹窗确认，连接结果实时提示。
-- 断开 / 被断开后立即停止收发，旧凭据同时失效。
 
 ## 架构
 
 ```mermaid
-flowchart LR
-    subgraph PC["Windows 电脑端"]
-        UI["tkinter 界面"]
-        CLEAN["清理 / 系统信息模块"]
-        HTTP["HTTP / WebSocket 传输服务"]
-        UDP["UDP 发现与连接确认"]
-        UI --> CLEAN
-        UI --> HTTP
-        UI --> UDP
+flowchart TB
+    subgraph PC["Windows 电脑端（Python 3.10+ / tkinter / 仅标准库）"]
+        direction TB
+        UI["界面层<br/>app_shell · page_* · view_*"]
+        CORE["引擎层<br/>scanner · cleaner · registry_cleaner · sysreclaim"]
+        SAFE["安全层<br/>hs_pathguard · hs_cleancore · hs_safety"]
+        LINK["协同层<br/>link_service · file_transfer · ws_server"]
+        CRYPTO["密码学<br/>hs_crypto（HMAC-SHA256 CTR + tag）"]
+        UI --> CORE --> SAFE
+        UI --> LINK
+        LINK --> CRYPTO
     end
 
-    subgraph PHONE["Android 手机端"]
-        APP["App 界面"]
-        WS["WebSocket 客户端"]
-        LAN["UDP 发现 / 确认"]
-        APP --> WS
-        APP --> LAN
+    subgraph PHONE["Android 手机端（原生 Java / 无 Gradle / 仅扫码使用 ZXing）"]
+        direction TB
+        AUI["界面层<br/>会话 · 设置 · 配对"]
+        ABIZ["业务层<br/>DeviceIdentity · ClipboardHistory · NotificationReply"]
+        ANET["网络层<br/>WebSocket · UDP 发现 · HsCrypto"]
+        AUI --> ABIZ --> ANET
     end
 
-    UDP <-->|"CMLINK_* 协议 · 47777/UDP"| LAN
-    HTTP <-->|"HTTP / WebSocket · 8080/TCP"| WS
+    ANET <-->|"WebSocket · 8080/TCP<br/>加密帧 + MAC"| LINK
+    ANET <-->|"UDP 广播 · 47777<br/>发现 + HMAC"| LINK
+    ANET <-.->|"RFCOMM 应急通道<br/>（无网络时）"| LINK
+
+    SAFE --> GUARD{{"路径护栏<br/>最终路径解析 · 拒绝 junction 逃逸"}}
+    GUARD --> DISK[("磁盘<br/>隔离区 · 备份清单")]
 ```
 
-- **同一 Wi-Fi**：UDP 广播互相发现 → 列表选择 → 对方弹窗同意 → 电脑签发一次性 token → WebSocket 建立长连接。
-- **不同网络**：手动填写公网 / IPv6 地址 + 电脑上显示的 6 位配对码；可选 UPnP 自动端口映射或 ZeroTier / Tailscale 组网。
-- **断开语义**：手机主动退出发送 `bye`，电脑右键断开发送 `kick`，两者都会立即吊销 token，HTTP / WebSocket 请求随即失效。
+**关键设计**：
 
-## 目录结构
+- **零第三方运行时依赖**。PC 只用标准库；Android 不用 AndroidX、不用 OkHttp，
+  仅内置 ZXing core 用于应用内扫码（Apache-2.0）。
+  代价是自己实现了加密与 WebSocket 分帧，收益是供应链面极小、审计成本低。
+- **明文协议 v2 契约**（[PROTOCOL_V2_SPEC.md](PROTOCOL_V2_SPEC.md)），
+  PC 与 Android 各自实现并交叉验证（Python 契约测试 + Java 向量测试）。
+- **安全层与引擎层分离**。删除动作必须经过 `hs_pathguard` → `hs_cleancore` → `hs_safety`，
+  任何绕过路径护栏的调用都会被单测捕获。
+
+更多细节见 [docs/architecture.md](docs/architecture.md) 与
+[docs/threat-model.md](docs/threat-model.md)。
+
+### 目录结构（节选）
 
 ```text
 .
-├── main.py                 # 程序入口与主界面
-├── scanner.py              # 垃圾扫描
-├── cleaner.py              # 清理执行
-├── registry_cleaner.py     # 注册表清理
-├── hardware_info.py        # 硬件信息
-├── network_tools.py        # 网络工具
-├── file_transfer.py        # HTTP / WebSocket 传输服务
-├── link_service.py         # 设备发现、配对与连接确认
-├── upnp_nat.py             # UPnP 自动端口映射（跨网络）
-├── page_*.py               # 各功能页面
+├── main.py                 # 组合根：CleanerApp 由各 mixin 组成
+├── version.py              # 单一版本源：PC / Android / versionCode
+├── hs_pathguard.py         # 路径护栏（最终路径解析、拒绝 junction 逃逸）
+├── hs_cleancore.py         # 删除执行与结果分类
+├── hs_safety.py            # 隔离区与清单（Quarantine / Manifest）
+├── hs_crypto.py            # v2 加密原语（HMAC-SHA256 CTR + 16B tag）
+├── hs_rules.py             # 声明式清理规则
+├── link_service.py         # UDP 发现、配对与连接确认
+├── file_transfer.py        # HTTP 传输服务
+├── ws_server.py            # WebSocket 服务
+├── page_*.py / view_*.py   # 功能页面
+├── rules/builtin_apps.json # 内置应用缓存规则
 ├── installer.iss           # Inno Setup 安装脚本
+├── 合枢HS.spec             # PyInstaller 配置
 ├── android/                # 手机端原生工程（无 Gradle）
-│   ├── src/                # Java 源码
-│   ├── res/                # 资源
-│   ├── AndroidManifest.xml
-│   └── build_apk.py        # 手工 APK 构建脚本
-└── .github/                # Issue / PR 模板
+├── docs/                   # 文档站（MkDocs）
+├── tools/                  # 发布工程脚本（打包 / SBOM / 发布清单）
+└── tests/                  # unittest 回归用例（含版本守卫）
 ```
 
-## 快速开始
+---
 
-### 运行电脑端
+## 路线图
 
-要求：Windows 10/11 x64、Python 3.10+。程序只使用标准库，无需安装第三方依赖。
+| 阶段 | 主题 | 亮点 | 状态 |
+| --- | --- | --- | --- |
+| 3.0 | 把地基补完 | 撤销时间线、影响模拟、设备信任、规则市场、空间洞察、连续体验、设置中心、SBOM/CodeQL | ✅ 已交付 |
+| 3.1 | 从能用到好用 | 商店上架、F-Droid、真实发布密钥、更多语言 | 进行中 |
+| 3.2 | 可运营 | 审计导出、远程管理、SLA | 规划 |
+| 4.0 | 生态 | 插件 API、插件市场、v4 协议提案、TLS/证书固定 | 规划 |
 
-```bash
-python main.py
-```
+完整版（含 Non-goals 与状态标记）见 [ROADMAP.md](ROADMAP.md)。
+文档站：[docs/index.md](docs/index.md)（本地 `mkdocs serve` 预览）。
 
-> 清理硬盘、注册表等功能需要管理员权限；首次运行建议从源码启动观察行为。
-
-### 打包 Windows 安装包
-
-```bash
-pip install pyinstaller
-python -m PyInstaller "C盘清理大师.spec" --noconfirm
-python android/build_apk.py --clean
-```
-
-确认 `dist\C盘清理大师.exe` 与 `android\CleanMasterLink.apk` 存在后，用 [Inno Setup 6](https://jrsoftware.org/isinfo.php) 编译：
-
-```bash
-ISCC.exe installer.iss
-```
-
-### 构建 Android App
-
-要求：
-
-- JDK 17（设置 `JAVA_HOME`）
-- Android SDK Platform 34 与 Build-Tools 34.0.0（设置 `ANDROID_SDK_ROOT` 或 `ANDROID_HOME`）
-
-```bash
-python android/build_apk.py --clean
-```
-
-产物为 `android/CleanMasterLink.apk`。首次构建会自动生成开发用签名密钥 `android/cleanmaster.keystore`，**该文件已被 `.gitignore` 排除，请勿提交**。发布自己的构建时可通过环境变量 `HS_KS_PASS` / `HS_KS_ALIAS` 指定口令与别名。
-
-## 使用说明
-
-1. 打开电脑端「设备协同」页，点击「开启协同服务」。
-2. 手机打开 App，点「搜索设备」；同一 Wi-Fi 下会列出这台电脑。
-3. 手机选中电脑后，电脑端弹窗确认；允许后自动建立连接。
-4. 也可以在电脑端「可连接的设备」里选中手机发起请求，由手机弹窗确认。
-5. 不在同一网络时：电脑勾选「允许跨网络访问」并设置数字访问码，手机手动输入公网 / IPv6 地址，再输入电脑上的 6 位配对码。
-
-断开后需要重新走一次「选设备 + 对方同意」，旧 token 无法继续收发消息。
-
-接收目录在「手机互传」页选择后会立即保存，下次打开或重启程序都会沿用；如需恢复默认，重新选择 `Downloads\C盘清理大师接收` 即可。
-
-手机锁屏后要保持连接与麦克风，请在 App 首页点「后台保活设置」，允许忽略电池优化，并在系统设置中允许自启动/后台运行。部分手机还需要在最近任务里锁定本应用。
-
-### 扫码配对与无 Wi-Fi 连接
-
-- 电脑端「手机互传」页点「📱 App 扫码配对」，选择手机能访问的网段地址后，用手机系统相机扫码即可自动配对；相机不能直接打开 App 时，手动输入弹窗里的地址和配对码。
-- 没有 Wi-Fi 时，手机端点「连接方式」，可选择 USB 网络共享、手机热点或蓝牙 PAN；建立连接后回到 App 点「自动发现」。
-- 电脑端「🌐 所有地址」会列出全部网卡地址，USB 网络共享 / 热点 / 蓝牙 PAN 建好后选择对应网段即可。
-
-## 通信协议
-
-| 通道 | 端口 | 用途 |
-| --- | --- | --- |
-| UDP 广播 | 47777 | 设备发现、连接请求 / 同意 / 拒绝、token 下发 |
-| HTTP | 8080（可自动避让） | 文件上传下载、文字消息、会话列表 |
-| WebSocket | 8080 | 实时消息、剪贴板、通知、手机麦克风音频 |
-
-局域网内的连接请求只接受私有地址来源；公网访问默认关闭，开启后仍需访问码或配对 token。
-
-## 安全设计
-
-- 默认只允许局域网访问，跨网络访问需要显式开启并设置数字访问码。
-- App 请求必须携带有效 token（走 `X-Transfer-Token` 请求头，不出现在 URL）；token 30 天过期。
-- 电脑端「已配对设备」可查看并移除配对记录，移除后立即踢掉在线连接。
-- 断开 / 被断开时 token 立即吊销；Android 关闭 `allowBackup`，避免备份导出凭据。
-- 微信 / QQ 专清按版本识别目录：AppData 配置目录只提示不删除，消息库 `nt_db`
-  永不触碰，已接收文件默认不清理。
-- 释放量按实际删除成功的字节统计，被占用的文件会提示"跳过"；计划任务默认只清系统垃圾。
-- 上传文件名做安全清洗，杜绝路径穿越；上传大小可配置上限。
-- 手机麦克风只做实时传输，不落盘；录音期间有常驻红色提示与通知。
-- 不依赖任何云端中转，数据只在设备之间直接传输。
+---
 
 ## 参与贡献
 
-欢迎提交 Issue 与 Pull Request。开始之前请阅读：
+不需要会写代码也能帮忙：
 
-- [CONTRIBUTING.md](CONTRIBUTING.md)
-- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
-- [SECURITY.md](SECURITY.md)
+- **报 Bug**：[Bug 模板](.github/ISSUE_TEMPLATE/bug_report.yml)（附日志更快定位）
+- **提需求**：[功能模板](.github/ISSUE_TEMPLATE/feature_request.yml)（讲场景，别只给结论）
+- **写规则**：按 [规则格式](docs/rules-format.md) 提交应用缓存规则
+- **补文档**：`docs/` 下任何不清楚的地方都值得修
+- **做翻译**：`hs_i18n` 目前覆盖中/英，其他语言欢迎 PR
+
+代码贡献请先读 [CONTRIBUTING.md](CONTRIBUTING.md) 与
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)，治理规则见 [GOVERNANCE.md](GOVERNANCE.md)。
+新手任务看 [`good first issue`](https://github.com/H-S-10086/heshu-hs/labels/good%20first%20issue)。
+
+提交前请本地跑与 CI 相同的检查：
+
+```powershell
+python -m compileall -q .
+python -m unittest discover -s tests -v
+```
+
+---
+
+## 升级与兼容性
+
+### PC：3.0 起彻底改名，安装器自动迁移
+
+- 可执行文件改为 **`合枢HS.exe`**，安装目录改为 `%ProgramFiles%\合枢HS`，
+  Inno Setup 使用新的 `AppId`，不再沿用旧产品标识。
+- 安装器启动时会检测旧版 `C盘清理大师` 的卸载项，自动静默卸载旧版（含旧计划任务），
+  再安装新版，避免出现两份程序。若自动卸载失败，安装器会提示先手动卸载。
+- 显示名、开始菜单、桌面快捷方式、自动清理计划任务均改为「合枢 HS / 合枢HS」。
+- 配置目录 `%LOCALAPPDATA%\HeShuHS` 与备份目录 `%USERPROFILE%\CleanMasterBackup`
+  沿用旧路径，迁移后配置与会话历史不丢失。
+- 若从 2.x 升级，配置按 `schema_version` 自动迁移，迁移前先备份；迁移器随 `hs_config` 落地（3.x）。
+
+### Android：包名变更，必须卸载重装
+
+- 包名由 `com.cleanmaster.link` 改为 **`io.heshu.hs`**。Android 把包名视为应用身份，
+  包名变化意味着**系统认为这是另一个应用**，无法覆盖升级。
+- **升级步骤**：卸载旧版 → 安装新版 → 重新扫码配对。
+- 旧版的本地数据（剪贴板历史、通知历史、配对记录）不会迁移；如需保留，
+  先在旧版导出，再在新版导入（3.0 起支持 JSON 导入）。
+- 深链：主 scheme 改为 `heshu://`，**保留 `cmlink://` 作为兼容**，旧二维码仍可识别。
+- 若你之前用自签名构建安装过，签名不同也会导致 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`，
+  同样需要卸载重装。
+- Android 强制要求 APK 签名，且覆盖安装必须使用**同一把密钥**。构建脚本固定复用
+  `android/cleanmaster.keystore`，缺失时直接报错，不会偷偷换钥；只有显式传
+  `--new-key` 才会生成新密钥（旧版将无法覆盖安装）。
+
+### 协议：v2 不变，3.x 只做兼容扩展
+
+3.0.0 仍实现协议 **v2**（[PROTOCOL_V2_SPEC.md](PROTOCOL_V2_SPEC.md)）。
+新增消息类型（`device_hello` / `notification_reply` / `clipboard_history`）为**可选扩展**：
+对端不支持时自动降级，不破坏既有握手。协议变更记录见 [docs/protocol.md](docs/protocol.md)。
+
+**成对升级**：PC 3.0.0 与 Android 3.0.0 共同实现 v2 + 扩展；跨大版本混用会被拒绝。
+「兼容模式」仅用于本地调试，存在明文风险，不要在日常网络使用。
+
+---
 
 ## 更新日志
 
-见 [CHANGELOG.md](CHANGELOG.md)。
+见 [CHANGELOG.md](CHANGELOG.md)。发版流程见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。
+
+---
 
 ## 许可证
 
-本项目基于 [MIT License](LICENSE) 开源。
+- **代码**：[Apache License 2.0](LICENSE)，版权主体 `H-S-10086`。
+- **商标**：`合枢 HS` / `HeShu HS` 名称与图标**不在** Apache-2.0 授权范围内，
+  使用规则见 [TRADEMARK.md](TRADEMARK.md)。
+- **隐私**：[PRIVACY.md](PRIVACY.md)（PIPL / GDPR 对照）。
+- **安全**：[SECURITY.md](SECURITY.md)（漏洞报告与响应时限）。
+- **企业功能边界**：`ee/` 目录（若存在）采用商业许可，本版未创建该目录；
+  核心功能全部在 Apache-2.0 范围内，不存在"开源阉割版"。
+- **发布默认开源（第二修正案）**：除非在发布说明、Issue、PR 或提交信息中明确声明其它意图，
+  推送到 GitHub 即视为按 Apache-2.0 开源发布；详见
+  [GOVERNANCE.md](GOVERNANCE.md#9-修正案)。
+
+**第三方规则许可提示**：「缓存清理」页的可选 **Winapp2.ini 导入**支持外部规则，
+这些规则可能采用 CC BY-NC-SA / CC BY-SA 等许可。本项目**不随包分发**任何 winapp2 规则文件；
+你自行导入的规则须遵守其原许可，且不得视为本项目 Apache-2.0 授权的一部分。
+导入器仅解析 FileKey / ExcludeKey / Detect / RECURSE / REMOVESELF 字段，并逐条经过路径护栏。
+
+---
 
 ## 免责声明
 
-清理类功能可能删除文件或修改系统设置，属于不可逆操作。请在使用前备份重要数据，并在理解每项操作含义后再执行。因使用本软件造成的任何数据丢失或系统问题，作者不承担责任。
+清理类功能可能删除文件或修改系统设置，属于不可逆操作。请在使用前备份重要数据，
+并在理解每项操作含义后再执行。软件按 Apache-2.0 第 7、8 条「按原样」提供，
+不附带任何明示或暗示担保。

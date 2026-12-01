@@ -22,6 +22,7 @@ from tkinter import filedialog
 
 from scanner import format_size
 from registry_cleaner import RegistryEngine
+from page_base import PageBase, bind_tree_keyboard
 
 
 def _backup_dir():
@@ -169,6 +170,8 @@ class RegistryPage:
             except Exception:
                 pass
         self.tree.bind("<Button-1>", self._on_tree_click)
+        # D5：键盘空格/回车切换当前行勾选
+        bind_tree_keyboard(self.tree, self._toggle_tree_item)
 
         tk.Label(
             card,
@@ -264,33 +267,13 @@ class RegistryPage:
             self._busy = False
             self._error("操作失败", f"无法启动后台任务：{e}")
 
-    def _error(self, title, msg):
-        """安全弹窗（错误）"""
-        try:
-            self.app.show_error(title, msg)
-        except Exception:
-            pass
-
-    def _info(self, title, msg):
-        """安全弹窗（信息）"""
-        try:
-            self.app.show_info(title, msg)
-        except Exception:
-            pass
-
-    def _warn(self, title, msg):
-        """安全弹窗（警告）"""
-        try:
-            self.app.show_warning(title, msg)
-        except Exception:
-            pass
-
-    def _confirm(self, title, msg):
-        """安全确认框，异常时按“否”处理"""
-        try:
-            return bool(self.app.ask_yes_no(title, msg))
-        except Exception:
-            return False
+    # D6：通用 helper 统一复用 page_base.PageBase，避免四份重复实现
+    _error = PageBase._error
+    _info = PageBase._info
+    _warn = PageBase._warn
+    _confirm = PageBase._confirm
+    _set_status = PageBase._set_status
+    _as_pair = staticmethod(PageBase._as_pair)
 
     def _set_clean_enabled(self, enabled):
         try:
@@ -298,13 +281,6 @@ class RegistryPage:
                 self.clean_btn.config(state=tk.NORMAL if enabled else tk.DISABLED)
         except Exception:
             pass
-
-    @staticmethod
-    def _as_pair(result):
-        """把可能为 None / 非元组的结果规整为 (bool_or_int, str_or_list)"""
-        if isinstance(result, tuple) and len(result) == 2:
-            return result[0], result[1]
-        return None, None
 
     # ==================== 表格交互 ====================
 
@@ -316,6 +292,11 @@ class RegistryPage:
             pass
         self._rows = {}
 
+    def _toggle_tree_item(self, iid):
+        """切换单行勾选（鼠标与键盘共用）"""
+        cur = self.tree.set(iid, "sel")
+        self.tree.set(iid, "sel", "" if cur == "✓" else "✓")
+
     def _on_tree_click(self, event):
         """点击「选择」列（第 1 列）切换勾选状态"""
         try:
@@ -324,8 +305,7 @@ class RegistryPage:
             if region == "cell" and col == "#1":
                 iid = self.tree.identify_row(event.y)
                 if iid:
-                    cur = self.tree.set(iid, "sel")
-                    self.tree.set(iid, "sel", "" if cur == "✓" else "✓")
+                    self._toggle_tree_item(iid)
         except Exception:
             pass
 

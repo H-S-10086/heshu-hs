@@ -2,12 +2,15 @@
 """
 文件粉碎 / 空闲空间擦除引擎
 ------------------------------------------------------------
-把主程序原有的"隐私清理"（仅删除）升级为"不可恢复级隐私链路"：
+在"隐私清理"（仅删除）之上提供多遍覆写式的文件粉碎与空闲空间擦除：
 
   1) 文件粉碎：按业界通行的多遍覆写算法把文件内容物理覆盖后删除，
-     使普通数据恢复软件无法还原。
-  2) 空闲空间擦除：把磁盘上"已删除文件残留的数据块"用覆写数据盖掉，
-     从而防止被恢复。
+     可显著降低普通恢复软件还原的概率；**不保证绝对不可恢复**。
+  2) 空闲空间擦除：尽力覆盖已删除文件的残留数据块；同样不保证彻底清除。
+
+【SSD 重要说明】固态硬盘的 FTL 映射、磨损均衡与 TRIM 会让"原地覆写"
+落到新的物理页，旧页可能仍保留数据或在垃圾回收后被清除。因此本工具
+**不保证在 SSD 上达到不可恢复**（详见 SSD_CAVEAT）。
 
 设计原则（务必遵守）：
   - 只使用 Python 3.12 标准库 + 项目内 scanner 模块，绝不引入第三方依赖
@@ -52,8 +55,27 @@ BLOCK_SIZE = 1024 * 1024
 # 空闲空间擦除时保留的磁盘余量（200MB）
 FREE_SPACE_RESERVE = 200 * 1024 * 1024
 
-# 空闲空间擦除临时文件名（有辨识度，便于识别与清理）
-FREE_SPACE_TMP_NAME = "__shred_free_space_tmp__.dat"
+# 空闲空间擦除临时文件前缀：随机名 + O_EXCL，避免覆盖已有文件
+FREE_SPACE_TMP_NAME = "__shred_free_space_tmp__"
+
+# A5：SSD 上原地覆写的诚实边界，所有 UI 文案与日志都应带上
+SSD_CAVEAT = ("注意：SSD 的 FTL/磨损均衡/TRIM 会使原地覆写落到新的物理页，"
+              "本工具不保证在 SSD 上达到不可恢复状态。")
+
+
+def _create_free_space_tmp(drive):
+    """A5：随机文件名 + O_EXCL 创建，避免覆盖盘上已有同名文件。"""
+    last = None
+    for _ in range(64):
+        name = "%s_%s.dat" % (FREE_SPACE_TMP_NAME, secrets.token_hex(12))
+        path = os.path.join(drive, name)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            return fd, path
+        except FileExistsError as e:
+            last = e
+            continue
+    raise last or OSError("无法创建唯一的空闲空间擦除临时文件")
 
 # 按位取反查找表：用 bytes.translate 以 C 语言速度完成 b ^ 0xFF
 _INVERT_TABLE = bytes(255 - i for i in range(256))
@@ -118,7 +140,7 @@ class ShredEngine:
                 "id": alg_id,
                 "name": meta["name"],
                 "passes": meta["passes"],
-                "desc": meta["desc"],
+                "desc": meta["desc"] + "；" + SSD_CAVEAT,
             })
         return result
 
@@ -346,14 +368,32 @@ class ShredEngine:
         }
 
         # ---- 收集待处理文件（目录只取其内部文件，绝不删除目录本身） ----
+        # A5：系统目录黑名单 + 拒绝 junction + 最终路径解析
+        import hs_pathguard
         targets = []
         for p in (paths or []):
+            ok, why = hs_pathguard.critical_guard(p)
+            if not ok:
+                result["failures"].append({"path": p, "reason": why})
+                result["fail_count"] += 1
+                self._log("拒绝粉碎：" + str(p) + "（" + why + "）")
+                continue
             try:
                 if os.path.isdir(p):
-                    for dirpath, _dirnames, filenames in os.walk(
-                            p, onerror=lambda e: None):
+                    for dirpath, dirnames, filenames in os.walk(
+                            p, topdown=True, onerror=lambda e: None):
+                        dirnames[:] = [d for d in dirnames
+                                       if not hs_pathguard.is_junction(
+                                           os.path.join(dirpath, d))]
                         for f in filenames:
-                            targets.append(os.path.join(dirpath, f))
+                            target = os.path.join(dirpath, f)
+                            tok, twhy = hs_pathguard.critical_guard(target)
+                            if tok:
+                                targets.append(target)
+                            else:
+                                result["failures"].append(
+                                    {"path": target, "reason": twhy})
+                                result["fail_count"] += 1
                 elif os.path.isfile(p):
                     targets.append(p)
                 else:
@@ -389,7 +429,7 @@ class ShredEngine:
 
         # ---- 实际粉碎 ----
         alg_name = ALGORITHMS.get(algorithm, {}).get("name", algorithm)
-        self._log(f"开始粉碎：算法={alg_name}，文件数={total_files}")
+        self._log(f"开始粉碎：算法={alg_name}，文件数={total_files}；" + SSD_CAVEAT)
         span = 100.0 / total_files
 
         for i, t in enumerate(targets):
@@ -426,8 +466,10 @@ class ShredEngine:
         if self._stop:
             result["stopped"] = True
 
+        result["ssd_caveat"] = SSD_CAVEAT
         self._emit(100,
-                   f"粉碎结束：成功 {result['success_count']}，失败 {result['fail_count']}")
+                   f"粉碎结束：成功 {result['success_count']}，失败 {result['fail_count']}；"
+                   + SSD_CAVEAT)
         return result
 
     def shred_path(self, path, algorithm="dod"):
@@ -458,7 +500,8 @@ class ShredEngine:
           - 这是高耗时操作：需先写满剩余空间再覆写，机械硬盘可能需要
             几十分钟到几小时，且期间磁盘可用空间会被占满。
           - 不要在 SSD 上频繁使用：大量写入会消耗固态硬盘寿命（写入放大）。
-          - 该操作同样不可逆，但只影响"已删除文件"的残留数据，不影响现存文件。
+          - 该操作只影响"已删除文件"的残留数据，不影响现存文件。
+          - 诚实边界：SSD 上不保证不可恢复，见 SSD_CAVEAT。
 
         流程：
           1) shutil.disk_usage(drive) 取剩余空间，目标写入量 = 剩余空间 - 200MB
@@ -509,12 +552,17 @@ class ShredEngine:
             result["written_bytes"] = target
             result["message"] = (f"预览：将向 {drive} 写入约 {format_size(target)} "
                                  f"（剩余空间 {format_size(free_before)} - 保留 200MB），"
-                                 f"未写入任何数据。")
+                                 f"未写入任何数据。" + SSD_CAVEAT)
             self._log(result["message"])
             self._emit(100, result["message"])
             return result
 
-        tmp_path = os.path.join(drive, FREE_SPACE_TMP_NAME)
+        try:
+            fd, tmp_path = _create_free_space_tmp(drive)
+        except OSError as e:
+            result["message"] = f"无法创建临时文件：{drive}（{e}）"
+            self._log(result["message"])
+            return result
         start = time.time()
         written = 0
         fill_block = 4 * 1024 * 1024  # 填充阶段用 4MB 块
@@ -522,9 +570,13 @@ class ShredEngine:
         try:
             # ---- 阶段一：写满空闲空间（进度 0~60） ----
             try:
-                fh = open(tmp_path, "wb")
+                fh = os.fdopen(fd, "wb")
             except (OSError, PermissionError) as e:
-                result["message"] = f"无法创建临时文件：{tmp_path}（{e}）"
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                result["message"] = f"无法打开临时文件：{tmp_path}（{e}）"
                 self._log(result["message"])
                 return result
 
@@ -572,6 +624,7 @@ class ShredEngine:
                 self._log(f"临时文件删除失败，请手动清理：{tmp_path}")
 
         result["seconds"] = round(time.time() - start, 2)
+        result["ssd_caveat"] = SSD_CAVEAT
         try:
             result["free_after"] = shutil.disk_usage(drive).free
         except (OSError, PermissionError):
@@ -584,7 +637,7 @@ class ShredEngine:
         else:
             result["success"] = True
             result["message"] = (f"空闲空间擦除完成：写入 {format_size(written)}，"
-                                 f"耗时 {result['seconds']} 秒。")
+                                 f"耗时 {result['seconds']} 秒。" + SSD_CAVEAT)
         self._log(result["message"])
         self._emit(100, result["message"])
         return result

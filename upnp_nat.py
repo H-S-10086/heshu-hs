@@ -25,10 +25,14 @@ SOAP 调用 AddPortMapping / GetExternalIPAddress。
 import re
 import time
 import socket
+import atexit
+import ipaddress
+import threading
 import urllib.parse
 import urllib.request
 import urllib.error
 import xml.etree.ElementTree as ET
+import hs_netguard
 
 
 SSDP_ADDR = "239.255.255.250"
@@ -37,10 +41,89 @@ SSDP_ST = "urn:schemas-upnp-org:device:InternetGatewayDevice:1"
 WAN_IP_PREFIX = "urn:schemas-upnp-org:service:WANIPConnection:"
 WAN_PPP_PREFIX = "urn:schemas-upnp-org:service:WANPPPConnection:"
 MAP_DESC = "HeShu-HS-Transfer"
+# 默认禁用：必须由主控在用户显式确认后调用 set_enabled(True)
+ENABLED_DEFAULT = False
+DEFAULT_LEASE = 3600          # 1 小时有限租约（0=永久，已禁止）
+RENEW_MARGIN = 300            # 到期前 5 分钟续期
+
+_enabled = ENABLED_DEFAULT
+_state_lock = threading.RLock()
+_leases = {}                  # port -> {"control","service","local_ip","lease","expires"}
 
 
 class UpnpError(Exception):
     """UPnP 操作失败（消息可直接展示给用户）"""
+
+
+def set_enabled(value):
+    """显式开启/关闭 UPnP 映射；返回当前状态"""
+    global _enabled
+    with _state_lock:
+        _enabled = bool(value)
+        if not _enabled:
+            for port in list(_leases):
+                try:
+                    unmap_port(port)
+                except Exception:
+                    pass
+        return _enabled
+
+
+def is_enabled():
+    with _state_lock:
+        return _enabled
+
+
+def _require_enabled():
+    if not is_enabled():
+        raise UpnpError("UPnP 端口映射默认关闭，请在用户确认后显式开启")
+
+
+def _location_allowed(location, source_ip):
+    """
+    SSDP 来源校验：Location 的 host 必须是 RFC1918 私网地址、不是本机，
+    且与 SSDP 应答源同网段。阻止伪造 SSDP 诱导对内网的 SOAP 请求（SSRF）。
+    """
+    try:
+        parsed = urllib.parse.urlparse(location)
+        if parsed.scheme.lower() != "http":
+            return False
+        host = parsed.hostname or ""
+    except Exception:
+        return False
+    if not host:
+        return False
+    addrs = []
+    try:
+        addrs = [a[4][0] for a in socket.getaddrinfo(host, None, socket.AF_INET)]
+    except Exception:
+        try:
+            ipaddress.ip_address(host)
+            addrs = [host]
+        except Exception:
+            return False
+    if not addrs:
+        return False
+    local = hs_netguard.machine_ips(refresh=False)
+    try:
+        src = ipaddress.ip_address(str(source_ip or "").split("%")[0])
+    except ValueError:
+        return False
+    for raw in addrs:
+        addr_text = raw.split("%")[0]
+        if addr_text in local:
+            return False
+        try:
+            addr = ipaddress.ip_address(addr_text)
+        except ValueError:
+            return False
+        if not addr.is_private or addr.is_loopback or addr.is_link_local:
+            continue
+        # 必须是网关/同网段设备：源 IP 与 Location 主机同 /24
+        if ipaddress.ip_network("%s/24" % src, strict=False) == \
+                ipaddress.ip_network("%s/24" % addr, strict=False):
+            return True
+    return False
 
 
 def _local_ip_towards(host):
@@ -83,7 +166,7 @@ def _ssdp_locations(timeout=3.0):
             rounds += 1
             while time.time() < deadline:
                 try:
-                    data, _addr = s.recvfrom(65535)
+                    data, sender = s.recvfrom(65535)
                 except socket.timeout:
                     break
                 except Exception:
@@ -93,7 +176,8 @@ def _ssdp_locations(timeout=3.0):
                     head = line.lower()
                     if head.startswith("location:"):
                         loc = line.split(":", 1)[1].strip()
-                        if loc and loc not in locations:
+                        if (loc and loc not in locations
+                                and _location_allowed(loc, sender[0])):
                             locations.append(loc)
     finally:
         try:
@@ -200,7 +284,10 @@ def _soap(control, service, action, args, timeout=6.0):
         raise UpnpError("网关无响应：%s" % e)
 
 
-def _add_mapping(gw, port, local_ip):
+def _add_mapping(gw, port, local_ip, lease_seconds=DEFAULT_LEASE):
+    lease = int(lease_seconds)
+    if lease <= 0:
+        lease = DEFAULT_LEASE
     return _soap(gw["control"], gw["service"], "AddPortMapping", [
         ("NewRemoteHost", ""),
         ("NewExternalPort", port),
@@ -209,35 +296,42 @@ def _add_mapping(gw, port, local_ip):
         ("NewInternalClient", local_ip),
         ("NewEnabled", 1),
         ("NewPortMappingDescription", MAP_DESC),
-        ("NewLeaseDuration", 0),
+        ("NewLeaseDuration", lease),
     ])
 
 
-def map_port(port, local_ip=None, timeout=3.0):
-    """
-    把外网 TCP port 映射到本机同名端口。
+def _rm_mapping(control, service, port):
+    return _soap(control, service, "DeletePortMapping", [
+        ("NewRemoteHost", ""),
+        ("NewExternalPort", int(port)),
+        ("NewProtocol", "TCP"),
+    ])
 
-    成功返回 {"ok":True,"public_ip":...,"local_ip":...,"control":...}
-    失败抛 UpnpError，消息可直接展示。
+
+def map_port(port, local_ip=None, timeout=3.0, lease_seconds=DEFAULT_LEASE):
     """
+    把外网 TCP port 映射到本机同名端口（有限租约）。
+
+    默认禁用；主控必须在用户显式确认后调用 set_enabled(True)。
+    成功返回 {"ok":True,"public_ip":...,"local_ip":...,"control":...,
+              "expires_at":...}。失败抛 UpnpError。
+    """
+    _require_enabled()
     port = int(port)
+    lease = int(lease_seconds) if int(lease_seconds) > 0 else DEFAULT_LEASE
     gw = discover_gateway(timeout=timeout)
     local_ip = local_ip or _local_ip_towards(gw.get("host"))
     if not local_ip:
         raise UpnpError("未能确定本机在局域网中的 IP")
 
     try:
-        _add_mapping(gw, port, local_ip)
+        _add_mapping(gw, port, local_ip, lease)
     except UpnpError as e:
         # 718 = ConflictInMappingEntry：端口上已有旧映射，删掉重试一次
         if "718" not in str(e):
             raise
-        _soap(gw["control"], gw["service"], "DeletePortMapping", [
-            ("NewRemoteHost", ""),
-            ("NewExternalPort", port),
-            ("NewProtocol", "TCP"),
-        ])
-        _add_mapping(gw, port, local_ip)
+        _rm_mapping(gw["control"], gw["service"], port)
+        _add_mapping(gw, port, local_ip, lease)
 
     public_ip = ""
     try:
@@ -248,19 +342,96 @@ def map_port(port, local_ip=None, timeout=3.0):
     except Exception:
         pass
 
+    with _state_lock:
+        _leases[port] = {
+            "control": gw["control"], "service": gw["service"],
+            "local_ip": local_ip, "lease": lease,
+            "expires_at": time.time() + lease,
+        }
     return {"ok": True, "public_ip": public_ip, "local_ip": local_ip,
-            "control": gw["control"]}
+            "control": gw["control"], "expires_at": time.time() + lease}
 
 
 def unmap_port(port, timeout=3.0):
-    """删除之前添加的映射；失败静默返回 False"""
+    """删除映射：优先使用建映射时记录的 control URL，不重新信任 SSDP"""
+    with _state_lock:
+        lease = dict(_leases.get(int(port) or {}))
+        _leases.pop(int(port), None)
     try:
-        gw = discover_gateway(timeout=timeout)
-        _soap(gw["control"], gw["service"], "DeletePortMapping", [
-            ("NewRemoteHost", ""),
-            ("NewExternalPort", int(port)),
-            ("NewProtocol", "TCP"),
-        ])
+        if lease and lease.get("control") and lease.get("service"):
+            _rm_mapping(lease["control"], lease["service"], port)
+        else:
+            gw = discover_gateway(timeout=timeout)
+            _rm_mapping(gw["control"], gw["service"], port)
         return True
     except Exception:
         return False
+
+
+def unmap_all():
+    """进程退出/服务停止时撤销全部映射"""
+    with _state_lock:
+        ports = list(_leases)
+    for port in ports:
+        unmap_port(port)
+
+
+atexit.register(unmap_all)
+
+
+class LeaseManager:
+    """
+    有限租约 + 续期线程 + 退出撤销。
+    主控在跨网络访问开启时创建，关闭时调用 stop()。
+    """
+
+    def __init__(self, port, local_ip=None, lease_seconds=DEFAULT_LEASE):
+        self.port = int(port)
+        self.local_ip = local_ip
+        self.lease_seconds = int(lease_seconds)
+        self._stop = threading.Event()
+        self._thread = None
+        self.error = ""
+
+    def start(self):
+        _require_enabled()
+        info = map_port(self.port, self.local_ip,
+                        lease_seconds=self.lease_seconds)
+        self.local_ip = info["local_ip"]
+        self._thread = threading.Thread(target=self._loop,
+                                        name="hs-upnp-renew", daemon=True)
+        self._thread.start()
+        return True, info
+
+    def _loop(self):
+        while not self._stop.wait(max(30, self.lease_seconds - RENEW_MARGIN)):
+            try:
+                with _state_lock:
+                    lease = dict(_leases.get(self.port) or {})
+                if not lease:
+                    break
+                _add_mapping(
+                    {"control": lease["control"], "service": lease["service"]},
+                    self.port, self.local_ip, self.lease_seconds)
+                lease["expires_at"] = time.time() + self.lease_seconds
+                with _state_lock:
+                    if self.port in _leases:
+                        _leases[self.port] = lease
+            except Exception as e:
+                self.error = str(e)
+                break
+
+    def status(self):
+        with _state_lock:
+            lease = dict(_leases.get(self.port) or {})
+        return {
+            "port": self.port, "active": bool(lease),
+            "expires_at": lease.get("expires_at", 0),
+            "renewing": bool(self._thread and self._thread.is_alive()),
+            "error": self.error,
+        }
+
+    def stop(self):
+        self._stop.set()
+        self._thread = None
+        return unmap_port(self.port)

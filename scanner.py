@@ -71,7 +71,12 @@ class ScanResult:
         self.category = category      # 大分类：系统垃圾/微信专清/QQ专清/隐私痕迹/大文件...
         self.source = source          # 垃圾来源备注：如"Windows临时目录"
         self.path = path              # 展示用位置
-        self.paths = list(paths) if paths else ([path] if path else [])
+        # paths=[] 表示“明确没有可删路径”（例如全部被护栏拦截），
+        # 不能回退成把展示文本 path 当删除路径。
+        if paths is not None:
+            self.paths = list(paths)
+        else:
+            self.paths = [path] if path else []
         self.size = size              # 大小（字节）
         self.description = description  # 详细说明
         self.cleanable = bool(cleanable)
@@ -96,6 +101,21 @@ def get_social_include_files():
     return _INCLUDE_SOCIAL_FILES
 
 
+# 正在运行的扫描引擎实例。界面上的「停止扫描」必须作用于这些真实实例，
+# 而不是 CleanerApp.__init__ 中那个从未参与扫描的空壳引擎。
+_ACTIVE_SCAN_ENGINES = []
+
+
+def stop_all():
+    """请求停止当前所有扫描任务。线程安全由 GIL + 幂等 stop 保证。"""
+    for engine in list(_ACTIVE_SCAN_ENGINES):
+        try:
+            engine.stop()
+        except Exception:
+            pass
+    _ACTIVE_SCAN_ENGINES[:] = []
+
+
 def _display_paths(paths, limit=3):
     """把路径列表压成一段展示文本，避免表格里塞进一长串分号路径"""
     paths = [p for p in (paths or []) if p]
@@ -114,6 +134,9 @@ class ScanEngine:
         self.progress_callback = progress_callback
         self.results = []
         self._stop = False
+        _ACTIVE_SCAN_ENGINES.append(self)
+        if len(_ACTIVE_SCAN_ENGINES) > 64:
+            del _ACTIVE_SCAN_ENGINES[:-64]
 
     def stop(self):
         self._stop = True
@@ -157,14 +180,28 @@ class ScanEngine:
             ))
 
     def scan_recycle_bin(self):
-        """扫描回收站"""
+        """扫描回收站：与清理口径一致，用 SHQueryRecycleBinW 统计当前用户"""
         self._emit(15, "正在扫描回收站...")
-        # 尝试多个盘符的回收站
         total_size = 0
-        for drive in ['C', 'D', 'E', 'F']:
-            recycle_path = os.path.join(drive + ':\\', '$Recycle.Bin')
-            if os.path.exists(recycle_path):
-                total_size += get_size(recycle_path)
+        if os.name == 'nt':
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                class _RBINFO(ctypes.Structure):
+                    _fields_ = [("cbSize", wintypes.DWORD),
+                                ("i64Size", ctypes.c_longlong),
+                                ("i64NumItems", ctypes.c_longlong)]
+
+                info = _RBINFO()
+                info.cbSize = ctypes.sizeof(info)
+                fn = ctypes.windll.shell32.SHQueryRecycleBinW
+                fn.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_RBINFO)]
+                fn.restype = ctypes.c_long
+                if fn(None, ctypes.byref(info)) == 0:
+                    total_size = max(0, int(info.i64Size))
+            except Exception:
+                total_size = 0
         if total_size > 0:
             self.results.append(ScanResult(
                 category="系统垃圾",
@@ -204,21 +241,27 @@ class ScanEngine:
             ))
 
     def scan_thumbnail_cache(self):
-        """扫描缩略图缓存"""
+        """扫描缩略图缓存：paths 精确到 thumbcache 文件，避免误删 Explorer 目录其它内容"""
         self._emit(30, "正在扫描缩略图缓存...")
         local_appdata = os.environ.get('LOCALAPPDATA', '')
-        path = os.path.join(local_appdata, 'Microsoft', 'Windows', 'Explorer')
-        size = 0
-        if os.path.exists(path):
-            for f in os.listdir(path):
+        base = os.path.join(local_appdata, 'Microsoft', 'Windows', 'Explorer')
+        files = []
+        total = 0
+        if os.path.isdir(base):
+            for f in os.listdir(base):
                 if f.lower().startswith('thumbcache'):
-                    size += get_size(os.path.join(path, f))
-        if size > 0:
+                    fp = os.path.join(base, f)
+                    s = get_size(fp)
+                    if s > 0:
+                        total += s
+                        files.append(fp)
+        if total > 0:
             self.results.append(ScanResult(
                 category="系统垃圾",
                 source="资源管理器缩略图缓存",
-                path=path,
-                size=size,
+                path=_display_paths(files),
+                paths=files,
+                size=total,
                 description="文件夹/图片缩略图缓存，清理后浏览图片会稍慢但会自动重建。"
             ))
 
@@ -270,35 +313,77 @@ class ScanEngine:
             ))
 
     def scan_browser_cache(self):
-        """扫描浏览器缓存"""
+        """扫描浏览器缓存：多 Profile + Code Cache/GPUCache/ShaderCache"""
         self._emit(45, "正在扫描浏览器缓存...")
         local_appdata = os.environ.get('LOCALAPPDATA', '')
+        appdata = os.environ.get('APPDATA', '')
         total = 0
         detail = []
+        paths = []
 
-        # Chrome
-        chrome = os.path.join(local_appdata, 'Google', 'Chrome', 'User Data', 'Default', 'Cache')
-        if os.path.exists(chrome):
-            s = get_size(chrome)
-            if s > 0:
-                total += s
-                detail.append(f"Chrome缓存:{format_size(s)}")
+        chromium = [
+            ("Chrome", os.path.join(local_appdata, 'Google', 'Chrome', 'User Data')),
+            ("Edge", os.path.join(local_appdata, 'Microsoft', 'Edge', 'User Data')),
+            ("Brave", os.path.join(local_appdata, 'BraveSoftware', 'Brave-Browser', 'User Data')),
+            ("Vivaldi", os.path.join(local_appdata, 'Vivaldi', 'User Data')),
+            ("Chromium", os.path.join(local_appdata, 'Chromium', 'User Data')),
+            ("Opera", os.path.join(local_appdata, 'Opera Software', 'Opera Stable')),
+        ]
+        subs = ('Cache', 'Code Cache', 'GPUCache', 'ShaderCache', 'GrShaderCache',
+                os.path.join('Service Worker', 'CacheStorage'))
+        for label, root in chromium:
+            if not os.path.isdir(root):
+                continue
+            try:
+                if label == 'Opera':
+                    profiles = ['']
+                else:
+                    profiles = [p for p in os.listdir(root)
+                                if p == 'Default' or p.startswith('Profile ')]
+            except Exception:
+                continue
+            for prof in profiles:
+                base = os.path.join(root, prof) if prof else root
+                for sub in subs:
+                    p = os.path.join(base, sub)
+                    if not os.path.isdir(p):
+                        continue
+                    s = get_size(p)
+                    if s > 0:
+                        total += s
+                        paths.append(p)
+                        detail.append("%s/%s/%s:%s" % (
+                            label, prof or '.', sub, format_size(s)))
 
-        # Edge
-        edge = os.path.join(local_appdata, 'Microsoft', 'Edge', 'User Data', 'Default', 'Cache')
-        if os.path.exists(edge):
-            s = get_size(edge)
-            if s > 0:
-                total += s
-                detail.append(f"Edge缓存:{format_size(s)}")
+        # Firefox
+        for ff_root in (os.path.join(appdata, 'Mozilla', 'Firefox', 'Profiles'),
+                        os.path.join(local_appdata, 'Mozilla', 'Firefox', 'Profiles')):
+            if not os.path.isdir(ff_root):
+                continue
+            try:
+                profiles = os.listdir(ff_root)
+            except Exception:
+                continue
+            for prof in profiles:
+                pdir = os.path.join(ff_root, prof)
+                for sub in ('cache2', 'startupCache', 'shader-cache'):
+                    p = os.path.join(pdir, sub)
+                    if not os.path.isdir(p):
+                        continue
+                    s = get_size(p)
+                    if s > 0:
+                        total += s
+                        paths.append(p)
+                        detail.append("Firefox/%s/%s:%s" % (prof, sub, format_size(s)))
 
         if total > 0:
             self.results.append(ScanResult(
                 category="系统垃圾",
                 source="浏览器缓存文件",
-                path="浏览器缓存目录",
+                path=_display_paths(paths),
+                paths=paths,
                 size=total,
-                description="; ".join(detail) + "。浏览网页产生的临时缓存，清理后网页首次打开略慢。"
+                description="; ".join(detail[:6]) + "。浏览网页产生的临时缓存，清理后网页首次打开略慢。"
             ))
 
     # ==================== 微信专清 ====================
@@ -478,48 +563,56 @@ class ScanEngine:
     # ==================== 隐私清理 ====================
 
     def scan_privacy_traces(self):
-        """扫描隐私痕迹"""
+        """扫描隐私痕迹：图标缓存精确到文件，避免误删 Explorer 目录其它内容"""
         self._emit(70, "正在扫描隐私痕迹...")
         total = 0
         items = []
+        paths = []
         local_appdata = os.environ.get('LOCALAPPDATA', '')
 
         # 最近使用的文档
         recent = os.path.join(os.environ.get('APPDATA', ''), 'Microsoft', 'Windows', 'Recent')
-        if os.path.exists(recent):
+        if os.path.isdir(recent):
             s = get_size(recent)
             if s > 0:
                 total += s
-                items.append(("最近文档记录", s, recent))
+                items.append(("最近文档记录", s))
+                paths.append(recent)
 
         # 剪贴板历史
         clipboard = os.path.join(local_appdata, 'Microsoft', 'Windows', 'Clipboard')
-        if os.path.exists(clipboard):
+        if os.path.isdir(clipboard):
             s = get_size(clipboard)
             if s > 0:
                 total += s
-                items.append(("剪贴板历史", s, clipboard))
+                items.append(("剪贴板历史", s))
+                paths.append(clipboard)
 
-        # 系统事件日志缓存
+        # 图标缓存：只列 iconcache 文件本身
         event_cache = os.path.join(local_appdata, 'Microsoft', 'Windows', 'Explorer')
-        if os.path.exists(event_cache):
-            s = 0
+        icon_files = []
+        icon_size = 0
+        if os.path.isdir(event_cache):
             for f in os.listdir(event_cache):
                 if 'iconcache' in f.lower():
-                    s += get_size(os.path.join(event_cache, f))
-            if s > 0:
-                total += s
-                items.append(("图标缓存", s, event_cache))
+                    fp = os.path.join(event_cache, f)
+                    fs = get_size(fp)
+                    if fs > 0:
+                        icon_size += fs
+                        icon_files.append(fp)
+        if icon_size > 0:
+            total += icon_size
+            items.append(("图标缓存", icon_size))
+            paths.extend(icon_files)
 
         if total > 0:
-            privacy_paths = [p for _, _, p in items]
             self.results.append(ScanResult(
                 category="隐私清理",
                 source="最近文档/剪贴板/图标缓存",
-                path=_display_paths(privacy_paths),
-                paths=privacy_paths,
+                path=_display_paths(paths),
+                paths=paths,
                 size=total,
-                description="; ".join(f"{n}:{format_size(s)}" for n, s, _ in items) + "。清理后保护隐私，不影响系统运行。"
+                description="; ".join(f"{n}:{format_size(s)}" for n, s in items) + "。清理后保护隐私，不影响系统运行。"
             ))
 
     # ==================== 深度扫描 ====================

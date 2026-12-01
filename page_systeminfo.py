@@ -6,7 +6,7 @@
   标签页 1「硬件总览」   ：分组卡片展示 CPU / 内存 / 硬盘 / 显卡 / 主板 / 操作系统 / 电池
   标签页 2「实时占用与温度」：每 2 秒刷新 CPU/内存/磁盘读写，并可读取温度传感器
   标签页 3「硬盘健康」    ：SMART 健康、SSD/TRIM、磁盘错误检查、电池信息
-  标签页 4「网络工具」    ：网络信息、测速、DNS 优选、LSP / hosts / 连通性诊断
+  标签页 4「网络工具」    ：网络信息、LSP / hosts / 连通性诊断
 
 设计约束：
   - 仅使用标准库 + tkinter，以及 scanner.format_size、hardware_info.HardwareEngine、
@@ -22,6 +22,7 @@ from tkinter import ttk
 
 from scanner import format_size
 from hardware_info import HardwareEngine
+from page_base import PageBase
 
 # 网络引擎可能尚未就绪，容错导入：失败时页面仍可正常构建，网络标签页给出提示
 try:
@@ -58,6 +59,8 @@ class SystemInfoPage:
         self._page_dead = False
         self._refreshing = False
         self._live_frame = None
+        # 页面切走时真正被销毁的是这个 Notebook，而不是 parent 容器
+        self._root_widget = None
 
         # 控件引用（在 _build 中创建）
         self._hw_inner = None
@@ -77,11 +80,6 @@ class SystemInfoPage:
         self._battery_area = None
 
         self._net_info_area = None
-        self._speed_value_label = None
-        self._speed_buttons = []
-        self._speed_detail_label = None
-        self._dns_tree = None
-        self._dns_ip_map = {}
         self._lsp_area = None
         self._hosts_tree = None
         self._diag_tree = None
@@ -103,6 +101,10 @@ class SystemInfoPage:
         )
         nb = ttk.Notebook(self.parent)
         nb.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 10))
+        self._root_widget = nb
+        # 切页时 main._clear_content 只销毁 content 的子控件，
+        # 必须盯住本页自己的根控件，才能及时拦住迟到的后台回调。
+        nb.bind("<Destroy>", self._on_page_destroy, add="+")
 
         tab1 = tk.Frame(nb, bg=self.TH.BG)
         tab2 = tk.Frame(nb, bg=self.TH.BG)
@@ -182,14 +184,29 @@ class SystemInfoPage:
 
         def _on_wheel(event):
             try:
+                if not canvas.winfo_exists():
+                    return None
+                # 只有鼠标确实在内容区里才滚动本页内部画布，
+                # 否则交还给主窗口的全局滚动（侧边栏/内容区）。
+                cur = event.widget
+                inside = False
+                while cur is not None:
+                    if cur is canvas:
+                        inside = True
+                        break
+                    cur = cur.master
+                if not inside:
+                    return None
                 canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+                return "break"
             except Exception:
-                pass
+                return None
 
         inner.bind("<Configure>", _on_inner)
         canvas.bind("<Configure>", _on_canvas)
-        canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", _on_wheel))
-        canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+        # 注意：绝不能用 unbind_all —— 那会把主窗口的 <MouseWheel> 绑定一起删掉，
+        # 导致左侧功能栏和页面内容从此无法滚动。
+        canvas.bind_all("<MouseWheel>", _on_wheel, add="+")
         return outer, inner
 
     # ---------- 状态 / 异步 / 弹窗封装 ----------
@@ -246,32 +263,17 @@ class SystemInfoPage:
             return False
 
     def _on_page_destroy(self, event):
-        if event.widget is self.parent:
+        if (event.widget is self.parent
+                or event.widget is getattr(self, "_root_widget", None)):
             self._page_dead = True
+            self._alive = False
 
-    def _error(self, title, msg):
-        try:
-            self.app.show_error(title, msg)
-        except Exception:
-            pass
-
-    def _info(self, title, msg):
-        try:
-            self.app.show_info(title, msg)
-        except Exception:
-            pass
-
-    def _warn(self, title, msg):
-        try:
-            self.app.show_warning(title, msg)
-        except Exception:
-            pass
-
-    def _confirm(self, title, msg):
-        try:
-            return bool(self.app.ask_yes_no(title, msg))
-        except Exception:
-            return False
+    # D6：通用 helper 复用 PageBase（本页保留自己的销毁判定范式）
+    _error = PageBase._error
+    _info = PageBase._info
+    _warn = PageBase._warn
+    _confirm = PageBase._confirm
+    _set_status = PageBase._set_status
 
     def _fmt_size(self, value):
         """容量格式化：优先用 app.format_size，回退到模块内 format_size"""
@@ -454,8 +456,16 @@ class SystemInfoPage:
         self._run(work, done, on_progress)
 
     def _render_hardware(self, info):
+        if not self._ui_alive() or self._hw_inner is None:
+            return
         inner = self._hw_inner
-        for w in inner.winfo_children():
+        try:
+            if not inner.winfo_exists():
+                return
+            children = inner.winfo_children()
+        except Exception:
+            return
+        for w in children:
             w.destroy()
         if not isinstance(info, dict) or not info:
             tk.Label(
@@ -605,7 +615,7 @@ class SystemInfoPage:
             self._refreshing = False
 
     def _render_usage(self, data):
-        if not isinstance(data, dict):
+        if not self._ui_alive() or not isinstance(data, dict):
             return
         cpu = data.get("cpu_percent")
         mem = data.get("mem_percent")
@@ -1077,61 +1087,6 @@ class SystemInfoPage:
         self._net_info_area = tk.Frame(info_card, bg=self.TH.CARD_BG)
         self._net_info_area.pack(fill=tk.X, padx=15, pady=(0, 12))
 
-        # ---------- 小卡片 2：网络测速 ----------
-        speed_card = self._card(inner, fill=tk.X)
-        self._card_title(speed_card, "网络测速")
-        srow = self._card_body(speed_card)
-        ping_btn = self.app.button(srow, "Ping 测试", self._do_ping, kind="primary")
-        ping_btn.pack(side=tk.LEFT)
-        dl_btn = self.app.button(srow, "下载测速", self._do_download, kind="primary")
-        dl_btn.pack(side=tk.LEFT, padx=(8, 0))
-        ul_btn = self.app.button(srow, "上传测速", self._do_upload, kind="primary")
-        ul_btn.pack(side=tk.LEFT, padx=(8, 0))
-        self._speed_buttons = [ping_btn, dl_btn, ul_btn]
-
-        self._speed_value_label = tk.Label(
-            speed_card, text="未测试", bg=self.TH.CARD_BG, fg=self.TH.PRIMARY,
-            font=("Microsoft YaHei", 22, "bold"),
-        )
-        self._speed_value_label.pack(pady=(4, 2))
-        self._speed_detail_label = tk.Label(
-            speed_card, text="", bg=self.TH.CARD_BG, fg=self.TH.TEXT_LIGHT,
-            font=("Microsoft YaHei", 9), wraplength=900, justify=tk.CENTER,
-        )
-        self._speed_detail_label.pack(pady=(0, 12))
-
-        # ---------- 小卡片 3：DNS 优选 ----------
-        dns_card = self._card(inner, fill=tk.X)
-        self._card_title(dns_card, "DNS 优选")
-        drow = self._card_body(dns_card)
-        self.app.button(drow, "开始测速", self._do_measure_dns, kind="primary").pack(side=tk.LEFT)
-        tk.Label(
-            drow, text="逐个真实测量公共 DNS 的解析延迟，耗时较长，请耐心等待。",
-            bg=self.TH.CARD_BG, fg=self.TH.TEXT_LIGHT, font=("Microsoft YaHei", 9),
-        ).pack(side=tk.LEFT, padx=(12, 0))
-
-        self._dns_tree, container = self.app.make_table(
-            dns_card,
-            ("name", "ip", "avg", "status"),
-            (220, 160, 140, 120),
-            headings=("DNS名称", "IP", "平均延迟", "状态"),
-            height=5,
-        )
-        _pack_if_needed(container, fill=tk.BOTH, expand=False, padx=15, pady=(0, 6))
-        try:
-            container.pack_configure(fill=tk.BOTH, expand=False)
-        except Exception:
-            pass
-
-        dbtns = self._card_body(dns_card, pady=(0, 12))
-        self.app.button(dbtns, "设为系统 DNS", self._do_set_dns, kind="ghost").pack(side=tk.LEFT)
-        self.app.button(dbtns, "恢复自动获取", self._do_reset_dns, kind="ghost").pack(side=tk.LEFT, padx=(8, 0))
-        self.app.button(dbtns, "清空 DNS 缓存", self._do_flush_dns, kind="ghost").pack(side=tk.LEFT, padx=(8, 0))
-        tk.Label(
-            dbtns, text="「设为系统 DNS」请先在表格中选择一行。",
-            bg=self.TH.CARD_BG, fg=self.TH.TEXT_LIGHT, font=("Microsoft YaHei", 9),
-        ).pack(side=tk.LEFT, padx=(12, 0))
-
         # ---------- 小卡片 4：网络修复与 hosts ----------
         fix_card = self._card(inner, fill=tk.X)
         self._card_title(fix_card, "网络修复与 hosts")
@@ -1247,221 +1202,6 @@ class SystemInfoPage:
         )
         for key, value in rows:
             self._kv_row(area, key, value)
-
-    # ---------- 网络测速 ----------
-
-    def _set_speed_state(self, enabled, text=None):
-        for btn in self._speed_buttons:
-            try:
-                btn.config(state=tk.NORMAL if enabled else tk.DISABLED)
-            except Exception:
-                pass
-        if text is not None:
-            try:
-                self._speed_value_label.config(text=text, fg=self.TH.PRIMARY)
-            except Exception:
-                pass
-
-    def _do_ping(self):
-        self._set_speed_state(False, "测试中...")
-        try:
-            self._speed_detail_label.config(text="正在 Ping baidu.com（4 次）...")
-        except Exception:
-            pass
-        self._set_status("正在进行 Ping 测试...")
-
-        def done(result):
-            self._set_speed_state(True)
-            if result is None:
-                self._speed_value_label.config(text="失败")
-                self._speed_detail_label.config(text=self._last_error or "Ping 测试失败。")
-                return
-            try:
-                if isinstance(result, dict) and result.get("success"):
-                    avg = result.get("avg_ms")
-                    self._speed_value_label.config(
-                        text=f"平均 {float(avg):.0f} ms" if avg is not None else "成功")
-                    self._speed_detail_label.config(text=result.get("message") or "")
-                else:
-                    self._speed_value_label.config(text="失败")
-                    self._speed_detail_label.config(
-                        text=(result or {}).get("message") or "Ping 测试失败，未获得有效结果。")
-            except Exception:
-                pass
-            self._set_status("Ping 测试完成")
-
-        self._run(self._net_work("test_ping", host="baidu.com", count=4), done)
-
-    def _do_download(self):
-        self._set_speed_state(False, "测速中...")
-        try:
-            self._speed_detail_label.config(text="正在下载测速（约 8 秒），请稍候...")
-        except Exception:
-            pass
-        self._set_status("正在进行下载测速...")
-
-        def done(result):
-            self._set_speed_state(True)
-            if result is None:
-                self._speed_value_label.config(text="失败")
-                self._speed_detail_label.config(text=self._last_error or "下载测速失败。")
-                return
-            try:
-                if isinstance(result, dict) and result.get("success"):
-                    mbps = result.get("mbps")
-                    self._speed_value_label.config(
-                        text=f"{float(mbps):.1f} Mbps" if mbps is not None else "成功")
-                    self._speed_detail_label.config(text=result.get("message") or "")
-                else:
-                    self._speed_value_label.config(text="失败")
-                    self._speed_detail_label.config(
-                        text=(result or {}).get("message") or "下载测速失败。")
-            except Exception:
-                pass
-            self._set_status("下载测速完成")
-
-        self._run(self._net_work("test_download_speed", duration=8), done)
-
-    def _do_upload(self):
-        self._set_speed_state(False, "测速中...")
-        try:
-            self._speed_detail_label.config(text="正在上传测速，请稍候...")
-        except Exception:
-            pass
-        self._set_status("正在进行上传测速...")
-
-        def done(result):
-            self._set_speed_state(True)
-            if result is None:
-                self._speed_value_label.config(text="失败")
-                self._speed_detail_label.config(text=self._last_error or "上传测速失败。")
-                return
-            try:
-                if isinstance(result, dict) and result.get("success"):
-                    mbps = result.get("mbps")
-                    self._speed_value_label.config(
-                        text=f"{float(mbps):.1f} Mbps" if mbps is not None else "成功")
-                    self._speed_detail_label.config(text=result.get("message") or "")
-                else:
-                    self._speed_value_label.config(text="失败")
-                    self._speed_detail_label.config(
-                        text=(result or {}).get("message") or "上传测速失败。")
-            except Exception:
-                pass
-            self._set_status("上传测速完成")
-
-        self._run(self._net_work("test_upload_speed", duration=8), done)
-
-    # ---------- DNS 优选 ----------
-
-    def _do_measure_dns(self):
-        self._last_error = ""
-        self._dns_ip_map = {}
-        tree = self._dns_tree
-        if tree is not None:
-            for iid in tree.get_children():
-                tree.delete(iid)
-        self._set_status("正在测量各 DNS 服务器延迟，耗时较长...")
-
-        def done(result):
-            if result is None:
-                self._error("测速失败", self._last_error or "DNS 测速失败。")
-                return
-            try:
-                self._render_dns(result)
-            except Exception:
-                pass
-            self._set_status("DNS 测速完成")
-
-        self._run(self._net_work("measure_dns_servers"), done)
-
-    def _render_dns(self, items):
-        tree = self._dns_tree
-        if tree is None:
-            return
-        for iid in tree.get_children():
-            tree.delete(iid)
-        self._dns_ip_map = {}
-        if not isinstance(items, list) or not items:
-            tree.insert("", tk.END, values=("未获取到 DNS 测速结果", "", "不可用", "失败"))
-            return
-        for it in items:
-            if not isinstance(it, dict):
-                continue
-            avg = it.get("avg_ms")
-            if avg is None:
-                avg_txt = "不可用"
-            else:
-                try:
-                    avg_txt = f"{float(avg):.1f} ms"
-                except (TypeError, ValueError):
-                    avg_txt = str(avg)
-            status = "成功" if it.get("success") else "失败"
-            iid = tree.insert("", tk.END, values=(
-                it.get("name") or "未知", it.get("ip") or "", avg_txt, status,
-            ))
-            ip = it.get("ip") or it.get("dns")
-            if ip:
-                self._dns_ip_map[iid] = str(ip)
-
-    def _do_set_dns(self):
-        tree = self._dns_tree
-        sel = ()
-        try:
-            sel = tree.selection() if tree is not None else ()
-        except Exception:
-            sel = ()
-        if not sel:
-            self._warn("提示", "请先在 DNS 表格中选择一行，再点击「设为系统 DNS」。")
-            return
-        ip = self._dns_ip_map.get(sel[0])
-        if not ip:
-            self._warn("提示", "未能读取所选行的 IP 地址。")
-            return
-        if not self._confirm("确认", f"将把当前活动网卡的 DNS 设置为 {ip}。\n\n"
-                                     "此操作需要管理员权限，是否继续？"):
-            return
-        self._set_status(f"正在设置系统 DNS 为 {ip}...")
-
-        def done(result):
-            ok, msg = (result[0], result[1]) if isinstance(result, tuple) and len(result) == 2 else (False, "")
-            msg = str(msg)
-            if ok:
-                self._info("DNS 设置成功", msg)
-            else:
-                self._warn("DNS 设置失败", msg)
-            self._set_status("DNS 设置操作完成")
-
-        self._run(self._net_work("set_dns_servers", [ip]), done)
-
-    def _do_reset_dns(self):
-        if not self._confirm("确认", "将把当前活动网卡的 DNS 恢复为自动获取（DHCP）。\n"
-                                     "此操作需要管理员权限，是否继续？"):
-            return
-        self._set_status("正在恢复 DNS 自动获取...")
-
-        def done(result):
-            ok, msg = (result[0], result[1]) if isinstance(result, tuple) and len(result) == 2 else (False, "")
-            msg = str(msg)
-            if ok:
-                self._info("恢复成功", msg)
-            else:
-                self._warn("恢复失败", msg)
-            self._set_status("DNS 恢复操作完成")
-
-        self._run(self._net_work("reset_dns_servers"), done)
-
-    def _do_flush_dns(self):
-        self._set_status("正在刷新 DNS 缓存...")
-
-        def done(result):
-            if result:
-                self._info("完成", "DNS 解析缓存已刷新。")
-            else:
-                self._warn("未完成", "刷新 DNS 缓存未成功，请查看状态栏或稍后重试。")
-            self._set_status("DNS 缓存刷新完成")
-
-        self._run(self._net_work("flush_dns_cache"), done)
 
     # ---------- 网络修复与 hosts ----------
 

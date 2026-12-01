@@ -1,0 +1,45 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # 每周一 03:17 UTC 扫描一次，捕捉新披露的规则
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+  security-events: write
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: 分析 Python
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 初始化 CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: python
+          # security-extended 比默认多检查一批规则；本仓库体量小，开销可接受
+          queries: security-extended
+
+      - name: 自动构建（纯 Python 无需编译）
+        uses: github/codeql-action/autobuild@v3
+
+      - name: 执行分析
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:python"
+
+      # 说明：
+      # - Android 端是原生 Java 且无 Gradle，CodeQL 的 java 分析需要可编译工程；
+      #   当前用手工 javac 构建，暂不纳入自动分析，靠 HsCryptoTest 与人工审查覆盖。
+      # - 加密相关代码（hs_crypto.py）的改动仍要求两人审查，见 GOVERNANCE.md。

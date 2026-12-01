@@ -30,6 +30,7 @@ Windows 不允许用户态凭空造一个麦克风设备（WO Mic 靠的是自�
 import re
 import ctypes
 import threading
+import time
 from ctypes import wintypes
 from datetime import datetime
 
@@ -202,6 +203,7 @@ def detect_mic_route():
       "kind": "cable" | "stereo_mix" | "none",
       "render": {"index": i, "name": "..."} | None,   # 声音该播到哪个输出设备
       "mic": "CABLE Output (...)" | "立体声混音 (...)",  # 其它软件该选哪个麦克风
+      "needs_confirmation": bool,   # stere mix 回退必须用户显式确认
       "note": "给用户看的说明"
     }
 
@@ -231,6 +233,7 @@ def detect_mic_route():
             "kind": "cable",
             "render": render,
             "mic": mic_name,
+            "needs_confirmation": False,
             "note": "声音直接进入虚拟声卡。其它软件把麦克风选成「%s」即可，不会外放。" % mic_name,
         }
 
@@ -262,8 +265,10 @@ def detect_mic_route():
                 "kind": "stereo_mix",
                 "render": target,
                 "mic": mix["name"],
+                "needs_confirmation": True,
                 "note": ("声音会播到「%s」，其它软件把麦克风选成「%s」即可。"
-                         "注意：这条路会把电脑上其它声音一起录进去，建议外放音量调小。"
+                         "注意：这条路会把电脑上其它声音一起录进去，并且会外放，"
+                         "必须由用户显式确认后才能使用。"
                          % (target["name"], mix["name"])),
             }
 
@@ -274,7 +279,8 @@ def detect_mic_route():
                  "请安装 VB-Cable 虚拟声卡，或启用「立体声混音」。" % womic[0])
     else:
         note += "可安装 VB-Cable 虚拟声卡（免费），或在声音设置里启用「立体声混音」。"
-    return {"kind": "none", "render": None, "mic": "", "note": note}
+    return {"kind": "none", "render": None, "mic": "",
+            "needs_confirmation": False, "note": note}
 
 
 # ==================== 流式播放器 ====================
@@ -403,8 +409,24 @@ class MicSession:
         self.frames = 0
         self.playing = False
         self.player = None
-        self._lock = threading.Lock()
+        self._cond = threading.Condition()
         self._error = ""
+
+        # 抖动缓冲：先攒约 120ms 再播放，用一点延迟换连续的声音。
+        # 网络抖动（Wi-Fi 省电、路由排队）时不会立刻把声卡饿死。
+        self._jitter = bytearray()
+        self._block_align = self.channels * self.bits // 8
+        self._bytes_per_sec = max(1, self.rate * self._block_align)
+        self._preroll = max(self._block_align,
+                            int(self._bytes_per_sec * 0.12))
+        self._max_buffer = max(self._preroll * 4,
+                               int(self._bytes_per_sec * 0.6))
+        self._frame_bytes = max(self._block_align,
+                                int(self._bytes_per_sec * 0.04))
+        self._last_feed = 0.0
+        self._primed = False
+        self._feeder = None
+        self._feeder_stop = False
 
     def open(self):
         """只做实时播放：声音不落盘"""
@@ -419,22 +441,119 @@ class MicSession:
                 if p.ok:
                     self.player = p
                     self.playing = True
+                    self._start_feeder()
                 else:
                     self._error = p.error()
         return True
 
+    def _start_feeder(self):
+        if self._feeder is not None or self.player is None:
+            return
+        self._feeder_stop = False
+        t = threading.Thread(target=self._feed_loop, name="hs-mic-play",
+                             daemon=True)
+        self._feeder = t
+        t.start()
+
+    def _stop_feeder(self):
+        t = self._feeder
+        if t is None:
+            return
+        if t is threading.current_thread():
+            self._feeder = None
+            return
+        with self._cond:
+            self._feeder_stop = True
+            self._cond.notify_all()
+        try:
+            t.join(timeout=1.0)
+        except Exception:
+            pass
+        self._feeder = None
+
+    def _feed_loop(self):
+        """按实时速率从抖动缓冲取数据写声卡，避免来一帧写一帧造成卡顿"""
+        next_write = time.monotonic()
+        while True:
+            with self._cond:
+                if self._feeder_stop:
+                    return
+                if not self._primed:
+                    if len(self._jitter) < self._preroll:
+                        self._cond.wait(0.05)
+                        continue
+                    self._primed = True
+                    next_write = time.monotonic()
+                if len(self._jitter) < self._frame_bytes:
+                    last = self._last_feed
+                    self._cond.wait(0.03)
+                    if (len(self._jitter) < self._preroll
+                            and time.monotonic() - last > 0.4):
+                        # 断流超过 0.4 秒：下次重新预缓冲，避免半帧半帧地播
+                        self._primed = False
+                    continue
+                data = bytes(self._jitter[:self._frame_bytes])
+                del self._jitter[:self._frame_bytes]
+                backlog = len(self._jitter)
+                player = self.player
+            if player is not None:
+                player.write(data)
+            now = time.monotonic()
+            if backlog > int(self._bytes_per_sec * 0.35):
+                # 积压过多说明网络在补发旧音频：不再等待，尽快追上
+                next_write = now
+            else:
+                next_write += self._frame_bytes / float(self._bytes_per_sec)
+                delay = next_write - now
+                if delay > 0:
+                    time.sleep(min(delay, 0.08))
+
+    def switch_output(self, device_index):
+        """
+        运行中切换输出设备：关掉旧播放器并按新设备重开。
+        device_index 为 None 表示停止输出（不修改已接收的数据统计）。
+        """
+        self._stop_feeder()
+        with self._cond:
+            if self.player:
+                self.player.close()
+                self.player = None
+            self.playing = False
+            self._error = ""
+            if device_index is None:
+                return True, ""
+            p = _WaveOutPlayer(device_index, self.rate, self.channels, self.bits)
+            if p.ok:
+                self.player = p
+                self.playing = True
+                self._jitter.clear()
+                self._primed = False
+            else:
+                self._error = p.error()
+                return False, self._error
+        self._start_feeder()
+        return True, ""
+
     def feed(self, pcm):
-        """喂入一段 PCM 数据，直接送去声卡"""
+        """喂入一段 PCM 数据；由播放线程按实时节奏交给声卡"""
         if not pcm:
             return
-        with self._lock:
+        with self._cond:
             self.bytes_received += len(pcm)
             self.frames += len(pcm) // max(1, self.channels * self.bits // 8)
-            if self.player:
-                self.player.write(pcm)
+            if not self.player:
+                return
+            self._jitter.extend(pcm)
+            self._last_feed = time.monotonic()
+            if len(self._jitter) > self._max_buffer:
+                # 缓冲过大说明播放端落后：丢掉最旧的数据，控制延迟
+                del self._jitter[:len(self._jitter) - self._max_buffer]
+            self._cond.notify_all()
 
     def close(self):
-        with self._lock:
+        self._stop_feeder()
+        with self._cond:
+            self._jitter.clear()
             if self.player:
                 self.player.close()
                 self.player = None
@@ -466,7 +585,9 @@ class MicEngine:
         self.session = None
         self.history = []           # 完成的录音记录
         self.output_device = "auto"  # "auto" / None(仅保存) / 设备名 / 索引
-        self.route = {"kind": "none", "render": None, "mic": "", "note": ""}
+        self.stereo_mix_confirmed = False   # 立体声混音回退必须显式确认
+        self.route = {"kind": "none", "render": None, "mic": "",
+                      "needs_confirmation": False, "note": ""}
         self.route = detect_mic_route()
 
     def devices(self):
@@ -480,19 +601,74 @@ class MicEngine:
         self.route = detect_mic_route()
         return self.route
 
+    def confirm_stereo_mix(self, approved=True):
+        """
+        PC 端二次确认：没有虚拟声卡时，是否允许回退到「立体声混音」。
+        不调用则默认禁止回退，声音只保存不输出到声卡。
+        """
+        self.stereo_mix_confirmed = bool(approved)
+        # 已经开始的会话要立刻按新选择切换输出，否则用户点了「是」仍然没声音
+        session = self.session
+        if session is not None:
+            try:
+                ok, err = session.switch_output(self._resolve_render())
+            except Exception:
+                ok, err = False, ""
+            if not ok and err:
+                return False, "已保存确认，但切换声卡失败：%s" % err
+        if self.stereo_mix_confirmed:
+            return True, "已确认允许立体声混音回退（外放且会混入电脑其它声音）"
+        return True, "已撤销立体声混音授权，声音将不再输出到该设备"
+
+    def mic_relay_status(self):
+        """常驻转播状态 API：供主控在界面上持续显示"""
+        route = self.route or {}
+        return {
+            "active": self.session is not None,
+            "playing": bool(self.session and self.session.playing),
+            "output_device": self.output_device,
+            "route_kind": route.get("kind", "none"),
+            # 用户已经确认过立体声混音后，不再反复询问
+            "needs_confirmation": (bool(route.get("needs_confirmation"))
+                                   and not self.stereo_mix_confirmed),
+            "stereo_mix_confirmed": self.stereo_mix_confirmed,
+            "mic_target": route.get("mic", ""),
+            "note": route.get("note", ""),
+        }
+
     def set_output_device(self, device):
         """
         device 取值：
           "auto"  自动选最佳虚拟麦克风通路（默认）
-          None    不播放，仅保存 WAV
+          None    不输出声音
           名称/索引 指定输出设备
+
+        手机麦克风正在传输时切换也会立即生效，不需要先断开再重连。
         """
+        if isinstance(device, str) and device != "auto":
+            if find_device_index(device) is None:
+                return False, "找不到输出设备「%s」，请重新选择" % device
+
         self.output_device = device
         if device == "auto":
-            return True, self.refresh_route()["note"]
-        if device is None:
-            return True, "不播放，仅保存 WAV"
-        return True, "已设置输出设备：%s" % device
+            note = self.refresh_route().get("note", "")
+            msg = note or "已切换为自动选择输出"
+        elif device is None:
+            msg = "已切换为不输出：手机声音不会送到电脑声卡"
+        else:
+            msg = "已切换输出设备：%s" % device
+
+        session = self.session
+        if session is not None:
+            ok, err = session.switch_output(self._resolve_render())
+            if not ok:
+                return False, "选择已保存，但实时切换失败：%s" % err
+            msg += "（已实时生效）"
+            if device == "auto" and session.playing:
+                target = (self.route or {}).get("mic", "")
+                if target:
+                    msg += "；其它软件把麦克风选成「%s」" % target
+        return True, msg
 
     def _resolve_render(self):
         """把 output_device 解析成 waveOut 设备索引；None 表示不播放"""
@@ -502,6 +678,10 @@ class MicEngine:
         if dev == "auto":
             if not self.route or self.route.get("kind") == "none":
                 self.refresh_route()
+            if ((self.route or {}).get("kind") == "stereo_mix"
+                    and not self.stereo_mix_confirmed):
+                # 默认禁止自动回退到立体声混音：必须显式确认
+                return None
             r = (self.route or {}).get("render")
             return r["index"] if r else None
         if isinstance(dev, str):
@@ -554,10 +734,12 @@ class MicEngine:
 
     def status(self):
         if self.session is None:
-            return {"active": False, "devices": self.devices(),
-                    "route": self.route, "mic_targets": self.mic_targets()}
+            out = {"active": False, "devices": self.devices(),
+                   "route": self.route, "mic_targets": self.mic_targets()}
+            out.update(self.mic_relay_status())
+            return out
         s = self.session
-        return {
+        out = {
             "active": True,
             "seconds": s.audio_seconds(),
             "bytes": s.bytes_received,
@@ -568,3 +750,5 @@ class MicEngine:
             "mic_targets": self.mic_targets(),
             "error": s._error,
         }
+        out.update(self.mic_relay_status())
+        return out

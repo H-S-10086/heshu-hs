@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 深色主题（系统跟随深色时生效） -->
+    <style name="HsTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF141414</item>
+        <item name="android:colorAccent">#40A9FF</item>
+    </style>
+</resources>

@@ -32,6 +32,9 @@ import threading
 from datetime import datetime
 from ctypes import wintypes
 
+import hs_atomic
+import hs_crypto
+import hs_netguard
 from ws_server import WebSocketHub, WebSocketSession, OP_TEXT, OP_BINARY
 
 
@@ -51,8 +54,11 @@ PROTOCOL_VERSION = 1
 PHONE_TTL = 12.0
 # 连接请求等待对方确认的时长
 CONNECT_REQ_TTL = 60.0
-# 配对 token 有效期（天）。到期后必须重新配对 / 在电脑上同意。
-TOKEN_TTL_DAYS = 30
+# token 有效期：长期有效，直到用户在「设备信任」页移除/吊销。
+# 不再 8 小时过期，避免每次更新或隔天使用都要重新扫码。
+TOKEN_TTL_SECONDS = 3650 * 86400
+# 一次性 grant_code：60 秒有效、只能用一次
+GRANT_TTL_SECONDS = 60
 
 # 剪贴板轮询间隔（毫秒）。太快费 CPU，太慢手感差，500ms 比较平衡。
 CLIPBOARD_POLL_MS = 500
@@ -150,12 +156,16 @@ class DiscoveryResponder:
     为什么用广播：手机不知道电脑 IP，但知道"局域网里喊一嗓子"。
     """
 
-    def __init__(self, get_info, port=DISCOVERY_PORT):
+    def __init__(self, get_info, port=DISCOVERY_PORT, udp_secret=b""):
         """
         get_info: 无参函数，返回 dict（要回复给手机的内容）
+        udp_secret: v2 UDP HMAC 密钥；非空时所有发出的消息带 v/mac
         """
         self.get_info = get_info
         self.port = port
+        if isinstance(udp_secret, str):
+            udp_secret = hs_crypto.b64url_decode(udp_secret)
+        self.udp_secret = bytes(udp_secret or b"")
         self._sock = None
         self._thread = None
         self._running = False
@@ -212,17 +222,21 @@ class DiscoveryResponder:
                 reply = self.get_info()
                 reply["magic"] = MAGIC_OFFER
                 reply["v"] = PROTOCOL_VERSION
+                if self.udp_secret:
+                    reply = hs_crypto.udp_sign(reply, self.udp_secret)
                 payload = json.dumps(reply, ensure_ascii=False).encode("utf-8")
                 self._sock.sendto(payload, addr)
             except Exception:
                 continue
 
-    def send(self, payload, addr):
+    def send(self, payload, addr, sign=True):
         """从发现端口发送一条 JSON（保持源端口 47777，手机才能直接回包）"""
         sock = self._sock
         if sock is None:
             return False
         try:
+            if sign and self.udp_secret:
+                payload = hs_crypto.udp_sign(payload, self.udp_secret)
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             sock.sendto(data, addr)
             return True
@@ -253,14 +267,34 @@ class PairingManager:
     之后手机每次连接只带 token，不再需要输码。
     """
 
-    def __init__(self, state_file=None):
-        self._lock = threading.Lock()
+    def __init__(self, state_file=None, allow_legacy=None):
+        self._lock = threading.RLock()
         self.code = self._new_code()
-        self.tokens = {}          # token -> {"device":..., "paired_at":...}
+        self._code_born = time.time()   # 仅用于统计；配对码固定，不再轮换
+        self._fails = 0                 # 连续失败次数（仅用于限流提示）
+        self.tokens = {}          # token -> {"device":..., "paired_at":..., ...}
+        self.v2 = {}              # token -> 完整 v2 配对记录（含 key/nonce/code）
+        self.grants = {}          # grant_code -> {"ts":..., "device":...}
+        self._on_revoke = None    # 吊销回调：由 LinkService 装填，用于即时断连
+        self.allow_legacy = (hs_netguard.allow_legacy() if allow_legacy is None
+                             else bool(allow_legacy))
+        self.sig_verifier = hs_crypto.HttpSignatureVerifier()
         self.state_file = state_file or os.path.join(
             os.environ.get("USERPROFILE", os.environ.get("TEMP", ".")),
             "CleanMasterBackup", "link_paired.json")
         self._load()
+
+    def set_revoke_callback(self, callback):
+        """token 被吊销/全部清除时立刻通知传输层关闭通道（不等 5s 轮询）"""
+        self._on_revoke = callback
+
+    def _fire_revoke(self, token):
+        cb = self._on_revoke
+        if cb is not None:
+            try:
+                cb(token)
+            except Exception:
+                pass
 
     @staticmethod
     def _new_code():
@@ -270,15 +304,27 @@ class PairingManager:
     def refresh_code(self):
         with self._lock:
             self.code = self._new_code()
+            self._code_born = time.time()
+            self._fails = 0
+            self._save()
         return self.code
+
+    def current_code(self):
+        """读取固定配对码；跨重启、跨升级都不变，避免用户反复输入。"""
+        with self._lock:
+            return self.code
 
     def _load(self):
         if not os.path.exists(self.state_file):
+            self._save()
             return
         try:
             with open(self.state_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
+                saved_code = str(data.get("pair_code") or "").strip()
+                if len(saved_code) == 6 and saved_code.isdigit():
+                    self.code = saved_code
                 raw = data.get("tokens", {}) or {}
                 # 旧版本 token 没有过期时间：按"已过期"处理，强制重新配对。
                 now = time.time()
@@ -293,35 +339,61 @@ class PairingManager:
                     if exp > now:
                         kept[tok] = info
                 self.tokens = kept
-                if len(kept) != len(raw):
+                raw2 = data.get("v2", {}) or {}
+                kept2 = {}
+                for tok, info in raw2.items():
+                    if not isinstance(info, dict):
+                        continue
+                    try:
+                        exp2 = float(info.get("expires_at") or 0)
+                    except Exception:
+                        exp2 = 0
+                    if exp2 > now:
+                        kept2[tok] = info
+                self.v2 = kept2
+                if len(kept) != len(raw) or len(kept2) != len(raw2):
+                    self._save()
+                elif not data.get("pair_code"):
                     self._save()
         except Exception:
             self.tokens = {}
+            self.v2 = {}
 
     def _save(self):
         try:
             os.makedirs(os.path.dirname(self.state_file), exist_ok=True)
             with open(self.state_file, "w", encoding="utf-8") as f:
-                json.dump({"tokens": self.tokens}, f, ensure_ascii=False)
+                json.dump({"tokens": self.tokens, "v2": self.v2,
+                           "pair_code": self.code}, f, ensure_ascii=False)
+            try:
+                os.chmod(self.state_file, 0o600)
+            except Exception:
+                pass
         except Exception:
             pass
 
     def verify_code(self, code, device="未知设备"):
         """
         校验访问码，成功返回 token（字符串），失败返回 None。
+        配对码固定不轮换，便于长期使用；暴力枚举由外层 IP 限流拦截。
         """
         with self._lock:
-            if not code or str(code).strip() != self.code:
+            now = time.time()
+            try:
+                code_ok = bool(code) and secrets.compare_digest(
+                    str(code).strip().encode("utf-8"), self.code.encode("utf-8"))
+            except Exception:
+                code_ok = False
+            if not code_ok:
+                self._fails += 1
                 return None
             token = secrets.token_hex(16)
-            now = time.time()
             self.tokens[token] = {
                 "device": device,
                 "paired_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "expires_at": now + TOKEN_TTL_DAYS * 86400,
+                "expires_at": now + TOKEN_TTL_SECONDS,
             }
-            # 配对成功后立即换新码，防止被重复利用
-            self.code = self._new_code()
+            self._fails = 0
             self._save()
             return token
 
@@ -333,14 +405,132 @@ class PairingManager:
             self.tokens[token] = {
                 "device": device,
                 "paired_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "expires_at": now + TOKEN_TTL_DAYS * 86400,
+                "expires_at": now + TOKEN_TTL_SECONDS,
             }
             self._save()
             return token
 
-    def check_token(self, token):
+    # ---------- v2 配对：二维码带出 256-bit 会话密钥 ----------
+
+    def issue_pairing_v2(self, device="未知设备", ip="", name=""):
+        """
+        生成一次 v2 配对：32B token / 32B key / 16B nonce / 6 位展示码。
+        长期有效；注册进配对表并持久化（重启后仍可校验签名/解密旧帧）。
+        返回的 dict 直接喂给 qrcode_gen.pairing_v2_deeplink。
+        """
+        with self._lock:
+            now = time.time()
+            token = hs_crypto.b64url_encode(secrets.token_bytes(32))
+            key = hs_crypto.b64url_encode(secrets.token_bytes(32))
+            nonce = hs_crypto.b64url_encode(secrets.token_bytes(16))
+            code = self.code
+            record = {
+                "v": 2,
+                "token": token,
+                "key": key,
+                "nonce": nonce,
+                "udp_secret": hs_netguard.get_udp_secret(),
+                "code": code,
+                "device": device or "未知设备",
+                "name": name or device or "",
+                "ip": ip or "",
+                "created_at": now,
+                "expires_at": now + TOKEN_TTL_SECONDS,
+                "paired_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "consumed": False,
+            }
+            self.tokens[token] = {
+                "device": record["device"],
+                "paired_at": record["paired_at"],
+                "expires_at": record["expires_at"],
+                "bound_ip": ip or "",
+                "v2": True,
+            }
+            self.v2[token] = record
+            self._save()
+            return dict(record)
+
+    def make_grant_code(self, device="", ip=""):
+        """一次性 grant_code：60s TTL，仅经 UDP CONNECT_ACCEPT 发送"""
+        with self._lock:
+            code = uuid.uuid4().hex
+            now = time.time()
+            expired = [k for k, v in self.grants.items()
+                       if now - float(v.get("ts") or 0) > GRANT_TTL_SECONDS]
+            for k in expired:
+                self.grants.pop(k, None)
+            self.grants[code] = {"ts": now, "device": device or "",
+                                 "ip": ip or ""}
+            return code
+
+    def redeem_grant_code(self, code, device="", ip=""):
+        """兑换一次性 grant_code；成功返回新签发的 v2 记录，失败 None"""
+        with self._lock:
+            info = self.grants.pop(str(code or ""), None)
+            if not info:
+                return None
+            if time.time() - float(info.get("ts") or 0) > GRANT_TTL_SECONDS:
+                return None
+            return self.issue_pairing_v2(
+                device or info.get("device") or "手机", ip or info.get("ip") or "")
+
+    def consume_pairing_code(self, code, device="", ip=""):
+        """
+        /api/pair 的 v2 路径：code 未消费时换出 token。
+        v2 二维码流程已带出 token，Android 正常无需调用本方法。
+        """
+        with self._lock:
+            code = str(code or "").strip()
+            for _tok, rec in self.v2.items():
+                if not rec.get("consumed") and secrets.compare_digest(
+                        str(rec.get("code") or ""), code):
+                    rec["consumed"] = True
+                    rec["device"] = device or rec.get("device")
+                    if ip and not rec.get("ip"):
+                        rec["ip"] = ip
+                        self.tokens[rec["token"]]["bound_ip"] = ip
+                    self._save()
+                    return dict(rec)
+            return None
+
+    def key_for_token(self, token):
+        """HTTP 签名校验密钥：v2 直接取二维码里的 key32（协议 §3）"""
+        with self._lock:
+            rec = self.v2.get(token or "")
+        if rec:
+            return hs_crypto.b64url_decode(rec["key"])
+        return hs_crypto.token_key(token, b"hs-http-v2")
+
+    def frame_crypto_for_token(self, token):
+        """WS/BS 帧加密用的有状态 CryptoBox（每方向独立实例）"""
+        with self._lock:
+            rec = self.v2.get(token or "")
+        if rec:
+            return hs_crypto.HsCrypto(
+                hs_crypto.b64url_decode(rec["key"]),
+                hs_crypto.b64url_decode(rec["nonce"]))
+        raw = token.encode("utf-8") if isinstance(token, str) else (token or b"")
+        return hs_crypto.HsCrypto(
+            hs_crypto.hkdf_like(raw, b"hs-frame-key"),
+            hs_crypto.hkdf_like(raw, b"hs-frame-nonce", length=16))
+
+    def record_for_token(self, token):
+        with self._lock:
+            rec = self.v2.get(token or "")
+            return dict(rec) if rec else None
+
+    def check_token(self, token, ip=None, bind=True, device_id=None):
+        """
+        校验 token：长期有效（移除/吊销即失效）+ 首次使用绑定源 IP（同 /24 宽松）。
+        传入 ip 时自动绑定；换网段需要重新确认。
+
+        ``device_id``（来自握手头 ``X-HS-Device``）非空且该 token 已绑定过
+        设备时，ID 不一致直接拒绝（见 hs_trust）；未绑定则放行，由
+        ``bind_device`` 在握手/欢迎阶段完成首次绑定（trust on first use）。
+        """
         if not token:
             return False
+        wanted = str(device_id or "").strip().lower()[:32]
         now = time.time()
         with self._lock:
             info = self.tokens.get(token)
@@ -353,8 +543,24 @@ class PairingManager:
             if exp <= now:
                 # 过期即删除，避免长期驻留
                 del self.tokens[token]
+                self.v2.pop(token, None)
                 self._save()
                 return False
+            if wanted:
+                bound_device = str(info.get("device_id") or "")
+                if bound_device and not secrets.compare_digest(bound_device, wanted):
+                    return False
+            if bind and ip:
+                bound = str(info.get("bound_ip") or "")
+                if bound:
+                    if not hs_netguard.same_subnet(bound, ip):
+                        return False
+                else:
+                    info["bound_ip"] = str(ip)
+                    rec = self.v2.get(token)
+                    if rec:
+                        rec["ip"] = str(ip)
+                    self._save()
             return True
 
     def device_of(self, token):
@@ -362,18 +568,58 @@ class PairingManager:
             info = self.tokens.get(token)
             return info.get("device", "未知设备") if info else ""
 
+    def bind_device(self, token, device_id):
+        """把 ``X-HS-Device`` 摘要记到 token 上（首次绑定）。
+
+        已经绑定过其它设备时**拒绝改写**并返回空串：换设备必须重新扫码/重新信任，
+        否则旧 token 被复制到另一台手机就能绕过设备绑定。返回绑定后的设备 ID。
+        """
+        did = str(device_id or "").strip().lower()
+        if len(did) != 32 or any(c not in "0123456789abcdef" for c in did):
+            return ""
+        if not token:
+            return ""
+        with self._lock:
+            info = self.tokens.get(token)
+            if not info:
+                return ""
+            bound = str(info.get("device_id") or "")
+            if bound:
+                return bound if secrets.compare_digest(bound, did) else ""
+            info["device_id"] = did
+            rec = self.v2.get(token)
+            if isinstance(rec, dict):
+                rec["device_id"] = did
+            self._save()
+            return did
+
+    def device_bound_to(self, token):
+        """token 已绑定的设备 ID（未绑定返回空串）。"""
+        with self._lock:
+            info = self.tokens.get(token or "")
+            return str((info or {}).get("device_id") or "")
+
     def revoke(self, token):
         with self._lock:
             if token in self.tokens:
                 del self.tokens[token]
+                self.v2.pop(token, None)
                 self._save()
+                self.sig_verifier.reset(token)
+                self._fire_revoke(token)
                 return True
         return False
 
     def revoke_all(self):
         with self._lock:
+            tokens = list(self.tokens.keys())
             self.tokens.clear()
+            self.v2.clear()
+            self.grants.clear()
+            self.sig_verifier.reset()
             self._save()
+        for token in tokens:
+            self._fire_revoke(token)
 
     def revoke_by_prefix(self, token_id):
         """
@@ -387,7 +633,10 @@ class PairingManager:
             for tok in list(self.tokens.keys()):
                 if tok.startswith(token_id):
                     del self.tokens[tok]
+                    self.v2.pop(tok, None)
+                    self.sig_verifier.reset(tok)
                     self._save()
+                    self._fire_revoke(tok)
                     return tok
         return ""
 
@@ -406,6 +655,8 @@ class PairingManager:
                     "paired_at": v.get("paired_at", ""),
                     "expires_at": exp,
                     "remain_days": max(0, int((exp - now) // 86400)),
+                    "remain_seconds": max(0, int(exp - now)),
+                    "v2": bool(v.get("v2") or (k in self.v2)),
                 })
             out.sort(key=lambda x: x.get("paired_at", ""), reverse=True)
             return out
@@ -424,14 +675,18 @@ class LinkService:
     """
 
     def __init__(self, transfer_engine=None, progress_callback=None,
-                 event_callback=None):
+                 event_callback=None, trust_store=None):
         self.engine = transfer_engine
         self.progress_callback = progress_callback
         self.event_callback = event_callback
 
         self.hub = WebSocketHub()
         self.pairing = PairingManager()
-        self.discovery = DiscoveryResponder(self._discovery_info)
+        self.pairing.set_revoke_callback(self._on_pairing_revoked)
+        self.allow_legacy = self.pairing.allow_legacy
+        self.udp_secret = hs_crypto.b64url_decode(hs_netguard.get_udp_secret())
+        self.discovery = DiscoveryResponder(self._discovery_info,
+                                            udp_secret=self.udp_secret)
 
         self.device_id = self._load_or_make_device_id()
         self.pc_name = socket.gethostname() or "这台电脑"
@@ -450,6 +705,15 @@ class LinkService:
         self.clipboard_log = []      # 剪贴板同步记录
         self.connected_clients = []  # 已连接设备信息
 
+        # 设备信任 / 连续体验（惰性创建：模块缺失或落盘失败都只是降级）
+        self.trust_store = trust_store
+        self._trust_ready = trust_store is not None
+        self._clipboard_history = None
+        self._notification_center = None
+
+        # 蓝牙 Classic 应急通道（按需启动，未启动时为 None）
+        self.bluetooth = None
+
         # 局域网设备列表 / 连线确认（UDP 线程与界面线程共享，全部加锁）
         self._udp_lock = threading.Lock()
         self._discovered_phones = {}   # id -> {id,name,addr,last_seen}
@@ -460,11 +724,17 @@ class LinkService:
         # 手机麦克风：PC 端接收与声卡输出
         self.mic = None
         self._mic_owner = None      # 当前占用麦克风的那条连接（多台手机只允许一台）
+        self._mic_requests = {}     # requestId -> {"sid":..., "rate":..., ...}
+        self._mic_request_seq = 0
+        self._mic_trusted = set()   # 已确认允许麦克风的设备（重连后不再重复弹窗）
+        self._mic_trust_file = self._mic_trust_path()
         try:
             import mic_receiver
             self.mic = mic_receiver.MicEngine()
         except Exception:
             self.mic = None
+        # 上次已确认过的设备 / 立体声混音选择：升级或重启后不再反复询问
+        self._load_mic_trust()
 
     # ---------- 基础 ----------
 
@@ -498,6 +768,204 @@ class LinkService:
                 self.event_callback(kind, payload)
             except Exception:
                 pass
+
+    # ---------- 设备信任 / 能力权限（v3 增量） ----------
+
+    def _trust(self):
+        """惰性拿 TrustStore；模块缺失/磁盘异常返回 None（调用方按"默认允许"处理）。"""
+        if self._trust_ready:
+            return self.trust_store
+        self._trust_ready = True
+        try:
+            import hs_trust
+            self.trust_store = hs_trust.TrustStore()
+        except Exception:
+            self.trust_store = None
+            try:
+                import hs_log
+                hs_log.log_exception("trust store unavailable")
+            except Exception:
+                pass
+        return self.trust_store
+
+    @staticmethod
+    def _normalize_device(raw):
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        try:
+            import hs_trust
+            return hs_trust.normalize_device_id(text)
+        except Exception:
+            return text.lower()[:32]
+
+    def device_name(self, device_id):
+        """用设备摘要反查信任库里的手机名（HTTP 请求区分不同手机用）。"""
+        store = self._trust()
+        did = self._normalize_device(device_id)
+        if store is None or not did:
+            return ""
+        try:
+            record = store.get(did)
+        except Exception:
+            return ""
+        return str((record or {}).get("name") or "")
+
+    def device_allowed(self, device_id, capability):
+        """能力判定：信任库控制；未知设备默认允许（兼容旧客户端）。"""
+        key = str(capability or "").strip().lower()
+        capability = {"file": "files", "files": "files",
+                      "notification": "notifications",
+                      "notifications": "notifications",
+                      "clipboard": "clipboard", "mic": "mic",
+                      "remote": "remote"}.get(key, "")
+        if not capability:
+            return True
+        store = self._trust()
+        if store is None:
+            return True
+        did = self._normalize_device(device_id)
+        if not did:
+            return True
+        try:
+            if store.get(did) is None:
+                return True          # 未登记设备：保持旧行为，交给配对流程约束
+            return bool(store.is_allowed(did, capability))
+        except Exception:
+            return True
+
+    def _session_allowed(self, session, capability):
+        try:
+            device_id = (session.meta or {}).get("device_id") or ""
+        except Exception:
+            device_id = ""
+        return self.device_allowed(device_id, capability)
+
+    def bind_device(self, token, device_id, name="", ip="", permissions=None):
+        """把手机关联到信任库，并把设备 ID 绑到 token；返回规范化设备 ID（失败空串）。
+
+        token 已经绑定过**另一台**设备时直接拒绝（既不写信任库也不改 token），
+        避免旧 token 被搬到新手机后顺带把新设备加进信任列表。
+        """
+        raw = str(device_id or "").strip()
+        if not raw:
+            return ""
+        store = self._trust()
+        if store is None:
+            return ""
+        did = self._normalize_device(raw)
+        if not did:
+            return ""
+        if token:
+            try:
+                existing = self.pairing.device_bound_to(token)
+            except Exception:
+                existing = ""
+            if existing and existing != did:
+                return ""
+        try:
+            record = store.bind(token, did, name=str(name or "")[:64], ip=ip or "",
+                                permissions=permissions if isinstance(permissions, dict) else None)
+        except Exception:
+            return ""
+        bound = str((record or {}).get("device_id") or did)
+        if token:
+            try:
+                self.pairing.bind_device(token, bound)
+            except Exception:
+                pass
+        return bound
+
+    def device_permissions(self, device_id):
+        """返回该设备五类能力的布尔表；未知设备返回空 dict。"""
+        store = self._trust()
+        did = self._normalize_device(device_id)
+        if store is None or not did:
+            return {}
+        try:
+            record = store.get(did)
+        except Exception:
+            return {}
+        if not record:
+            return {}
+        perms = dict(record.get("permissions") or {})
+        if record.get("revoked"):
+            perms = {key: False for key in perms}
+        return perms
+
+    def _touch_device(self, session, ip=None):
+        """心跳/欢迎阶段刷新最后在线。"""
+        try:
+            device_id = (session.meta or {}).get("device_id") or ""
+        except Exception:
+            return False
+        store = self._trust()
+        if store is None or not device_id:
+            return False
+        try:
+            return bool(store.touch(device_id, ip))
+        except Exception:
+            return False
+
+    def _clipboard_store(self):
+        """惰性创建 ClipboardHistory；不可用时返回 None。"""
+        if self._clipboard_history is not None:
+            return self._clipboard_history
+        try:
+            import hs_clipboard
+            self._clipboard_history = hs_clipboard.ClipboardHistory()
+        except Exception:
+            self._clipboard_history = None
+            try:
+                import hs_log
+                hs_log.log_exception("clipboard history unavailable")
+            except Exception:
+                pass
+        return self._clipboard_history
+
+    def _notification_store(self):
+        """惰性创建 NotificationCenter；不可用时返回 None。"""
+        if self._notification_center is not None:
+            return self._notification_center
+        try:
+            import hs_notify
+            self._notification_center = hs_notify.NotificationCenter()
+        except Exception:
+            self._notification_center = None
+            try:
+                import hs_log
+                hs_log.log_exception("notification center unavailable")
+            except Exception:
+                pass
+        return self._notification_center
+
+    @property
+    def clipboard_history(self):
+        """供页面直接读取的剪贴板历史；不可用时返回 None。"""
+        return self._clipboard_store()
+
+    @property
+    def notification_center(self):
+        """供页面直接读取的通知中心；不可用时返回 None。"""
+        return self._notification_store()
+
+    def _on_pairing_revoked(self, token):
+        """吊销回调：立即关闭所有使用该 token 的 WS/BS 通道（不等 keepalive）"""
+        for sid, s in list(self.hub.all()):
+            if (s.meta.get("token") or "") == token:
+                try:
+                    s.send_json({"type": "kick",
+                                 "message": "凭据已吊销，连接已关闭"})
+                except Exception:
+                    pass
+                try:
+                    s.close(4001, "token revoked")
+                except Exception:
+                    pass
+                self.hub.remove(sid)
+                self.connected_clients = [
+                    c for c in self.connected_clients if c.get("sid") != sid]
+                self._notify("disconnected", s.meta.get("device") or "设备")
 
     def _http_port(self):
         """HTTP 传输服务实际监听的端口（未启动时退回默认 8080）"""
@@ -537,12 +1005,22 @@ class LinkService:
             if len(self._connect_events) > 30:
                 self._connect_events = self._connect_events[-30:]
 
+    def _udp_message_ok(self, msg):
+        """v2 UDP 消息必须带正确 mac；allow_legacy=false 时无 mac 一律丢弃"""
+        if not isinstance(msg, dict):
+            return False
+        if hs_crypto.udp_verify(msg, self.udp_secret):
+            return True
+        if msg.get("v") == 2:
+            return False
+        return bool(self.allow_legacy)
+
     def _on_discovery_message(self, msg, addr):
         """
         处理扩展 UDP 消息。
 
         返回 True 表示已消费；返回 False 交给默认的 DISCOVER 回复逻辑。
-        只接受局域网来源，公网包一律丢弃。
+        只接受局域网来源；v2 消息必须 HMAC 校验通过。
         """
         magic = msg.get("magic")
         if magic == MAGIC_DISCOVER:
@@ -552,6 +1030,14 @@ class LinkService:
         except Exception:
             return True
         if not self._is_lan(ip):
+            return True
+        # 首次配对前手机没有会话密钥：发现/连接确认类消息允许不带 MAC。
+        # 这些消息只用于展示设备与双向确认，真正建立会话仍需 token + 用户同意。
+        unsigned_control = (
+            MAGIC_ANNOUNCE, MAGIC_CONNECT_REQ,
+            MAGIC_CONNECT_ACCEPT, MAGIC_CONNECT_DENY,
+        )
+        if magic not in unsigned_control and not self._udp_message_ok(msg):
             return True
 
         if magic == MAGIC_ANNOUNCE:
@@ -567,10 +1053,17 @@ class LinkService:
                 port = DISCOVERY_PORT
             if not (0 < port < 65536):
                 port = DISCOVERY_PORT
+            try:
+                battery = int(msg.get("battery", -1))
+            except Exception:
+                battery = -1
             with self._udp_lock:
                 self._discovered_phones[did] = {
                     "id": did, "name": name, "addr": ip, "port": port,
                     "last_seen": time.time(),
+                    "battery": battery,
+                    "charging": bool(msg.get("charging")),
+                    "net": str(msg.get("net") or "")[:16],
                 }
             return True
 
@@ -615,25 +1108,27 @@ class LinkService:
                                          % pending.get("device", "手机"), ok=False)
                 return True
             if magic == MAGIC_CONNECT_ACCEPT:
-                # 手机同意了电脑的请求：签发 token 回给它，手机拿 token 连 WebSocket
-                token = self.pairing.grant(pending.get("device") or "手机")
+                # 手机同意电脑的请求：只回一次性 grant_code（60s TTL），
+                # token 不再经 UDP 明文传输；手机用 /api/pair 换取完整凭据。
+                grant_code = self.pairing.make_grant_code(
+                    pending.get("device") or "手机", ip)
                 sent = self.discovery.send({
-                    "magic": MAGIC_CONNECT_TOKEN,
+                    "magic": MAGIC_CONNECT_ACCEPT,
                     "v": PROTOCOL_VERSION,
                     "reqId": req_id,
-                    "token": token,
+                    "grant_code": grant_code,
                     "port": self._http_port(),
                     "name": self.pc_name,
                     "id": self.device_id,
                 }, (ip, addr[1]))
                 with self._udp_lock:
                     self._pending_connects.pop(req_id, None)
-                if sent:
+                if not sent:
+                    self.pairing.grants.pop(grant_code, None)
+                    self._push_connect_event("回复手机失败，请重试", ok=False)
+                else:
                     self._push_connect_event("「%s」已同意，等待手机接入"
                                              % pending.get("device", "手机"), ok=True)
-                else:
-                    self.pairing.revoke(token)
-                    self._push_connect_event("回复手机失败，请重试", ok=False)
                 return True
             return True           # TOKEN 是电脑发出的，忽略对端发来的
 
@@ -664,7 +1159,7 @@ class LinkService:
             info = dict(info) if info else None
         if not info:
             return False, "该设备已离线，请刷新列表"
-        req_id = secrets.token_hex(8)
+        req_id = uuid.uuid4().hex          # 128 bit，取代可嗅探的 64 bit 随机串
         ok = self.discovery.send({
             "magic": MAGIC_CONNECT_REQ,
             "v": PROTOCOL_VERSION,
@@ -719,15 +1214,16 @@ class LinkService:
                                      % info.get("device", "手机"), ok=False)
             return True, "已拒绝"
 
-        token = self.pairing.grant(info.get("device") or "手机")
+        grant_code = self.pairing.make_grant_code(
+            info.get("device") or "手机", str(info.get("addr") or ""))
         ok = self.discovery.send({
             "magic": MAGIC_CONNECT_ACCEPT, "v": PROTOCOL_VERSION,
-            "reqId": req_id, "token": token,
+            "reqId": req_id, "grant_code": grant_code,
             "port": self._http_port(), "name": self.pc_name,
             "id": self.device_id,
         }, addr)
         if not ok:
-            self.pairing.revoke(token)
+            self.pairing.grants.pop(grant_code, None)
             return False, "回复手机失败，请重试"
         self._push_connect_event("已允许「%s」连接" % info.get("device", "手机"), ok=True)
         return True, "已允许"
@@ -757,6 +1253,11 @@ class LinkService:
         self._keepalive_running = False
         self.stop_clipboard_watch()
         self.discovery.stop()
+        if self.bluetooth is not None:
+            try:
+                self.bluetooth.stop()
+            except Exception:
+                pass
         with self._udp_lock:
             self._discovered_phones.clear()
             self._pending_connects.clear()
@@ -788,7 +1289,9 @@ class LinkService:
                 for sid, s in self.hub.all():
                     # token 过期 / 被移除：立刻踢下线，避免长连接绕过有效期
                     tok = s.meta.get("token") or ""
-                    if tok and not self.pairing.check_token(tok):
+                    # 蓝牙会话的 token 只是内部去重标记，不参与 30 天配对校验
+                    if (tok and s.meta.get("transport") != "bt"
+                            and not self.pairing.check_token(tok)):
                         try:
                             s.send_json({"type": "kick",
                                          "message": "连接凭据已过期，请重新连接"})
@@ -802,6 +1305,16 @@ class LinkService:
                         self._notify("disconnected", s.meta.get("device") or "设备")
                         continue
                     idle = now - getattr(s, "last_active", now)
+                    pending = getattr(s, "queue_pending", 0)
+                    stale_send = now - getattr(s, "last_sent", now)
+                    if pending > 128 or stale_send > 30:
+                        # 慢客户端：发送队列积压或长时间发不出去，踢出避免拖垮广播
+                        try:
+                            s.close(1008, "slow client")
+                        except Exception:
+                            pass
+                        self.hub.remove(sid)
+                        continue
                     if idle > 50:
                         try:
                             s.close(1001, "idle timeout")
@@ -823,7 +1336,7 @@ class LinkService:
     # ---------- 配对 ----------
 
     def get_pair_code(self):
-        return self.pairing.code
+        return self.pairing.current_code()
 
     def refresh_pair_code(self):
         return self.pairing.refresh_code()
@@ -834,9 +1347,314 @@ class LinkService:
             return None
         return token
 
+    # ---------- v2 对外 API（主控集成） ----------
+
+    def issue_pairing_v2(self, device="未知设备", ip="", name=""):
+        """生成长期有效的 v2 配对记录（token/key/nonce/udp_secret）"""
+        return self.pairing.issue_pairing_v2(device, ip, name)
+
+    def pairing_v2_deeplink(self, record, ip="", port=0, name="",
+                            kind="wifi", mac=""):
+        """把 issue_pairing_v2 的记录构造成 cmlink:// 二维码内容"""
+        import qrcode_gen
+        return qrcode_gen.pairing_v2_deeplink(
+            ip or record.get("ip", ""), port or 0,
+            record.get("code", ""), name or record.get("name", "") or record.get("device", ""),
+            record.get("token", ""), record.get("key", ""),
+            record.get("nonce", ""), record.get("udp_secret", ""),
+            kind=kind, mac=mac)
+
+    def http_key_for_token(self, token):
+        """HTTP 签名校验密钥（供 file_transfer 调用）"""
+        return self.pairing.key_for_token(token)
+
+    def udp_secret(self):
+        """每安装持久保存的 UDP HMAC 密钥（b64url）"""
+        return hs_netguard.get_udp_secret()
+
+    def revoke_token_now(self, token):
+        """撤销单个 token 并立即关闭对应通道"""
+        return self.pairing.revoke(token)
+
+    def legacy_warning(self):
+        """兼容模式警告文案（UI 红色提示）"""
+        return hs_netguard.legacy_warning()
+
+    # ---------- 麦克风：PC 端二次确认 / 常驻状态 ----------
+
+    def _mic_trust_path(self):
+        try:
+            import hs_config
+            base = hs_config.state_dir()
+        except Exception:
+            base = os.path.join(
+                os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+                "HeShuHS")
+        return os.path.join(base, "mic_trust.json")
+
+    def _load_mic_trust(self):
+        """读取上次已同意的设备列表与立体声混音选择（跨重启生效）。"""
+        try:
+            data = hs_atomic.read_json(self._mic_trust_file, {}) or {}
+        except Exception:
+            data = {}
+        if isinstance(data.get("devices"), list):
+            self._mic_trusted = {str(x) for x in data["devices"] if str(x)}
+        if self.mic is not None and bool(data.get("stereo_mix_confirmed")):
+            self.mic.stereo_mix_confirmed = True
+
+    def _save_mic_trust(self):
+        try:
+            payload = {
+                "devices": sorted(self._mic_trusted)[-200:],
+                "stereo_mix_confirmed": bool(
+                    self.mic is not None and self.mic.stereo_mix_confirmed),
+            }
+            hs_atomic.write_json(self._mic_trust_file, payload)
+        except Exception:
+            pass
+
+    def _mic_device_key(self, session):
+        """设备稳定标识：优先 device_id，其次配对 token，最后来源地址。
+
+        手机断线重连会换一条连接，但 device_id/token 不变，因此用它判断
+        "是不是刚刚已经同意过的那台手机"，避免同一次使用里反复弹确认框。
+        """
+        try:
+            meta = session.meta or {}
+        except Exception:
+            return ""
+        if meta.get("device_id"):
+            return "id:" + str(meta["device_id"])
+        if meta.get("token"):
+            return "tok:" + str(meta["token"])
+        try:
+            addr = session.client_addr or ("", 0)
+            return "ip:" + str(addr[0])
+        except Exception:
+            return ""
+
+    def _activate_mic(self, session, rate=16000, channels=1, bits=16,
+                      request_id=None):
+        """真正打开声卡并把该连接设为麦克风所有者"""
+        ok, text = self.mic.start(rate=rate, channels=channels, bits=bits)
+        if ok:
+            session.meta["mic"] = True
+            self._mic_owner = session
+            key = self._mic_device_key(session)
+            if key and key not in self._mic_trusted:
+                self._mic_trusted.add(key)
+                self._save_mic_trust()
+        ack = {"type": "mic_ack", "ok": bool(ok),
+               "rate": rate, "channels": channels, "bits": bits,
+               "playing": bool(self.mic.session and self.mic.session.playing),
+               "message": text}
+        if request_id:
+            ack["requestId"] = request_id
+        session.send_json(ack)
+        self._notify("mic", {"state": "start", "ok": ok, "message": text})
+        return ok, text
+
+    def request_mic(self, session, rate=16000, channels=1, bits=16):
+        """手机发起 mic_start 时登记待确认请求，返回 requestId
+
+        手机在等待用户确认期间会重发 mic_start 探活；同一连接复用同一条
+        待确认请求，避免电脑端弹窗堆积、以及后面的请求把已批准的状态冲掉。
+        """
+        with self._udp_lock:
+            sid = None
+            for s_sid, s in self.hub.all():
+                if s is session:
+                    sid = s_sid
+                    break
+            if sid:
+                for rid, req in self._mic_requests.items():
+                    if req.get("sid") == sid:
+                        req.update({
+                            "rate": int(rate), "channels": int(channels),
+                            "bits": int(bits), "ts": time.time(),
+                        })
+                        return rid
+            self._mic_request_seq += 1
+            rid = "mic-%d-%s" % (self._mic_request_seq, uuid.uuid4().hex[:8])
+            self._mic_requests[rid] = {
+                "sid": sid, "rate": int(rate), "channels": int(channels),
+                "bits": int(bits), "ts": time.time(),
+                "device": session.meta.get("device") or "手机",
+            }
+        self._notify("mic_request", {"requestId": rid,
+                                     "device": session.meta.get("device") or "手机"})
+        return rid
+
+    def confirm_mic(self, request_id, approved=True):
+        """PC 端二次确认：批准后才真正打开声卡，拒绝则只回执不启动"""
+        with self._udp_lock:
+            req = self._mic_requests.pop(str(request_id), None)
+        if not req:
+            return False, "该麦克风请求已失效"
+        session = None
+        for _sid, s in self.hub.all():
+            if _sid == req.get("sid"):
+                session = s
+                break
+        if session is None or session.closed:
+            return False, "发起请求的手机已断开"
+        if not approved or self.mic is None:
+            session.send_json({"type": "mic_ack", "ok": False,
+                               "requestId": request_id,
+                               "message": "电脑端已拒绝麦克风请求"})
+            return True, "已拒绝麦克风请求"
+        if self.mic.is_active() and session is not self._mic_owner:
+            session.send_json({"type": "mic_ack", "ok": False,
+                               "requestId": request_id,
+                               "message": "麦克风已被其它设备占用"})
+            return False, "麦克风已被其它设备占用"
+        return self._activate_mic(session, req["rate"], req["channels"],
+                                  req["bits"], request_id=request_id)
+
+    def deny_mic(self, request_id):
+        return self.confirm_mic(request_id, approved=False)
+
+    def pending_mic_requests(self):
+        now = time.time()
+        with self._udp_lock:
+            for rid, req in list(self._mic_requests.items()):
+                if now - float(req.get("ts") or 0) > 60:
+                    self._mic_requests.pop(rid, None)
+            out = [dict(v, requestId=k)
+                   for k, v in self._mic_requests.items()]
+        return out
+
+    def request_phone_mic(self, device="", start=True):
+        """电脑端请求手机开/关麦克风（手机 App 收到后执行并回执）。"""
+        if not device:
+            return False, "请先选择一台已连接的手机"
+        payload = {
+            "type": "mic_command",
+            "action": "start" if start else "stop",
+            "from": "pc",
+            "ts": int(time.time() * 1000),
+        }
+        if self._send_to_device(device, payload):
+            return True, ("已请求「%s」开启麦克风" if start
+                          else "已请求「%s」关闭麦克风") % device
+        return False, "手机不在线"
+
+    def mic_status(self):
+        """常驻转播状态：主控可定时读取显示"""
+        out = self.mic.mic_relay_status() if self.mic is not None else {
+            "active": False, "playing": False,
+            "route_kind": "none", "needs_confirmation": False,
+            "stereo_mix_confirmed": False, "mic_target": "", "note": ""}
+        out["owner"] = (self._mic_owner.meta.get("device")
+                        if self._mic_owner is not None else "")
+        out["pending"] = self.pending_mic_requests()
+        # 界面刷新只需要轻量数据，避免每次去枚举声卡设备（会拖慢主线程）
+        if self.mic is not None and self.mic.session is not None:
+            try:
+                out["seconds"] = self.mic.session.audio_seconds()
+                out["bytes"] = self.mic.session.bytes_received
+            except Exception:
+                pass
+        return out
+
+    def confirm_stereo_mix_route(self, approved=True):
+        """确认/撤销立体声混音回退（无虚拟声卡时）"""
+        if self.mic is None:
+            return False, "PC 端音频模块不可用"
+        self.mic.refresh_route()
+        ok, msg = self.mic.confirm_stereo_mix(approved)
+        self._save_mic_trust()      # 记住选择，重启后不再反复询问
+        return ok, msg
+
+    def firewall_guide(self, port=None):
+        """首次启动防火墙引导（只返回命令，不执行）"""
+        return hs_netguard.firewall_guide(port or self._http_port())
+
+    # ---------- 蓝牙应急通道 ----------
+
+    def start_bluetooth(self):
+        if not self._running:
+            return False, "请先开启协同服务，再开启蓝牙应急通道"
+        if self.bluetooth is None:
+            try:
+                import bt_link
+                self.bluetooth = bt_link.BluetoothLink(self)
+            except Exception as e:
+                return False, "蓝牙模块不可用：%s" % e
+        return self.bluetooth.start()
+
+    def stop_bluetooth(self):
+        if self.bluetooth is None:
+            return False, "蓝牙应急通道未开启"
+        return self.bluetooth.stop()
+
+    def bluetooth_status(self):
+        if self.bluetooth is None:
+            return {"running": False, "address": "", "channel": 0,
+                    "clients": 0, "accepted": 0, "error": "", "note": ""}
+        return self.bluetooth.status()
+
+    def bluetooth_pair_info(self):
+        if self.bluetooth is None:
+            return None
+        return self.bluetooth.pair_info()
+
+    def push_bt_file(self, path, max_bytes=2 * 1024 * 1024):
+        """把一个小文件通过蓝牙通道发给手机（base64 走同一 WebSocket 帧）"""
+        if not path or not os.path.isfile(path):
+            return False, "文件不存在"
+        try:
+            size = os.path.getsize(path)
+            if size <= 0:
+                return False, "空文件不发送"
+            if size > max_bytes:
+                return False, "蓝牙应急通道仅支持 2 MB 以内的文件"
+            with open(path, "rb") as f:
+                raw = f.read()
+        except Exception as e:
+            return False, "读取文件失败：%s" % e
+        name = os.path.basename(path)
+        payload = {
+            "type": "bt_file",
+            "name": name,
+            "size": size,
+            "data": base64.b64encode(raw).decode("ascii"),
+            "from": "pc",
+            "ts": int(time.time() * 1000),
+        }
+        sent = 0
+        for _sid, s in self.hub.all():
+            if s.closed or s.meta.get("transport") != "bt":
+                continue
+            if s.send_json(payload):
+                sent += 1
+        if sent and self.engine is not None:
+            try:
+                self.engine.record_sent_file(name, size, path)
+            except Exception:
+                pass
+        if sent:
+            return True, "已通过蓝牙发送「%s」" % name
+        return False, "没有已连接的蓝牙设备"
+
     # ---------- WebSocket ----------
 
-    def attach_session(self, session: WebSocketSession, token=""):
+    def _crypto_for_session(self, token, transport):
+        """为 WS/BS 会话构造独立 CryptoBox； BT 使用配对二维码里的 k/n"""
+        if transport == "bt":
+            bt = self.bluetooth
+            rec = getattr(bt, "pairing", None) if bt is not None else None
+            if rec and rec.get("key") and rec.get("nonce"):
+                mat = hs_crypto.derive_pair_material(
+                    rec.get("token") or token, rec["key"], rec["nonce"],
+                    rec.get("udp_secret", ""))
+                return hs_crypto.HsCrypto(mat["frame_key"], mat["frame_nonce"])
+            return None
+        return self.pairing.frame_crypto_for_token(token)
+
+    def attach_session(self, session: WebSocketSession, token="", device=None,
+                       transport="wifi", device_id=""):
         """
         接管一条刚完成握手的 WebSocket 连接。
 
@@ -845,20 +1663,75 @@ class LinkService:
         如果只把消息循环丢到别的线程、自己立刻返回，连接就会马上被掐断
         （实测表现为：握手成功 → 连接数瞬间变 0 → 剪贴板全收不到）。
         ThreadingHTTPServer 本身给每个请求分配独立线程，所以阻塞在这里是安全的。
+
+        transport="bt" 时表示蓝牙应急通道：device 由握手请求头带进来，
+        token 只是内部去重标记，不参与 PairingManager 的有效期校验。
+
+        ``device_id`` 来自握手头 ``X-HS-Device``：有值时在欢迎阶段绑定/更新
+        信任库，并把 ID 记到会话与 token 上（后续 HTTP 请求据此校验）。
         """
-        device = self.pairing.device_of(token) or "未知设备"
+        crypto = self._crypto_for_session(token, transport)
+        if crypto is None and not self.allow_legacy:
+            # 没有会话密钥：拒绝明文连接（v1 只允许显式 allow_legacy）
+            try:
+                session.close(4003, "v2 encrypted frames required")
+            except Exception:
+                pass
+            return False
+        session.crypto = crypto
+        session.meta["v2"] = bool(crypto)
+        if crypto is not None:
+            session.enable_send_queue()   # 慢客户端由发送队列 + keepalive 踢出
+        device = device or self.pairing.device_of(token) or "未知设备"
         sid = self.hub.add(session)
         session.meta["device"] = device
         session.meta["token"] = token
+        session.meta["transport"] = transport
+        if transport == "bt":
+            # 非空标记用于「不要把手机自己发的文字再回传给它」，
+            # 但 keepalive 不会拿它去配对表里校验。
+            session.meta["token"] = "bt:%d" % sid
+        elif token:
+            # 手机 App 进程重启后 HTTP 签名 seq 会重新从 1 开始计数。
+            # 每次建立新会话时清掉该 token 的序号基线，避免后续请求
+            # 被误判为「seq 不递增」而全部 403。
+            # 只清 last_seq，不清 nonce 缓存：旧请求重放仍会被拒绝。
+            try:
+                self.pairing.sig_verifier.reset(token)
+            except Exception:
+                pass
+
+        # 欢迎阶段：绑定/更新设备信任（任何异常都不阻断握手）
+        raw_device = str(device_id or "").strip()
+        client_ip = session.client_addr[0] if session.client_addr else ""
+        if raw_device:
+            try:
+                bound = self.bind_device(
+                    token if transport != "bt" else "", raw_device,
+                    name=device, ip=client_ip)
+            except Exception:
+                bound = ""
+            session.meta["device_id"] = bound or self._normalize_device(raw_device)
+            session.meta["device_bound"] = bool(bound)
+            self._touch_device(session, client_ip)
+        addr_text = "%s:%s" % session.client_addr[:2]
+        if transport == "bt":
+            addr_text = "蓝牙 · %s" % (session.client_addr[0] if session.client_addr else "")
         close_reason = ""
         try:
             session.send_json({"type": "welcome", "server": self.pc_name})
+            self._send_capabilities(session, denied=None)
             self.connected_clients.append({
                 "sid": sid,
                 "device": device,
-                "addr": "%s:%s" % session.client_addr[:2],
+                "addr": addr_text,
+                "transport": transport,
                 "since": datetime.now().strftime("%H:%M:%S"),
                 "ts": time.time(),
+                "battery": -1,
+                "charging": False,
+                "net": "",
+                "device_id": session.meta.get("device_id") or "",
             })
             self._notify("connected", device)
             while True:
@@ -875,7 +1748,11 @@ class LinkService:
                 if op != OP_TEXT:
                     continue
                 try:
-                    msg = json.loads(data.decode("utf-8", errors="ignore"))
+                    msg = session.decode_json(data)
+                except hs_crypto.CryptoError:
+                    # seq 错 / tag 篡改 / 重放：立即断开，不给二次机会
+                    session.close(1008, "frame authentication failed")
+                    break
                 except Exception:
                     continue
                 try:
@@ -915,20 +1792,264 @@ class LinkService:
             self._notify("disconnected", device)
         return True
 
+    def _update_client_meta(self, session, msg):
+        """把心跳里的电量/网络类型写进已连接设备记录，供界面展示。"""
+        try:
+            battery = int(msg.get("battery", -1))
+        except Exception:
+            battery = -1
+        net = str(msg.get("net") or "")[:16]
+        charging = bool(msg.get("charging"))
+        sid = None
+        for s_sid, s in self.hub.all():
+            if s is session:
+                sid = s_sid
+                break
+        if sid is None:
+            return
+        for c in self.connected_clients:
+            if c.get("sid") == sid:
+                if battery >= 0:
+                    c["battery"] = battery
+                    c["charging"] = charging
+                if net:
+                    c["net"] = net
+                break
+
+    # ---------- v3：设备握手 / 能力 / 历史 / 回复 ----------
+
+    def _session_device_id(self, session):
+        try:
+            return str((session.meta or {}).get("device_id") or "")
+        except Exception:
+            return ""
+
+    def _send_capabilities(self, session, denied=None, permissions=None):
+        """下发 ``capability_update``：当前设备权限 + 本次被拒的能力。"""
+        device_id = self._session_device_id(session)
+        perms = permissions if isinstance(permissions, dict) else \
+            self.device_permissions(device_id)
+        payload = {
+            "type": "capability_update",
+            "deviceId": device_id,
+            "permissions": perms or {},
+            "denied": list(denied or []),
+        }
+        try:
+            return bool(session.send_json(payload))
+        except Exception:
+            return False
+
+    def _deny_capability(self, session, capability, reason=""):
+        """能力被拒时的统一反馈：不静默失败，让手机界面能提示用户。"""
+        try:
+            self._notify("capability_denied",
+                         {"device": session.meta.get("device") or "",
+                          "capability": capability, "reason": reason})
+        except Exception:
+            pass
+        self._send_capabilities(session, denied=[capability])
+
+    def _handle_device_hello(self, msg, session):
+        """``device_hello``：记录设备身份、平台与权限，回 capability_update。"""
+        raw = str(msg.get("deviceId") or msg.get("device_id") or "").strip()
+        name = str(msg.get("name") or "").strip()[:64]
+        platform = str(msg.get("platform") or "").strip()[:32]
+        version = str(msg.get("version") or "").strip()[:32]
+        if name:
+            session.meta["device"] = name
+        session.meta["platform"] = platform
+        session.meta["version"] = version
+        perms = msg.get("permissions")
+        if not isinstance(perms, dict):
+            perms = None
+        if raw:
+            client_ip = session.client_addr[0] if session.client_addr else ""
+            bound = ""
+            try:
+                bound = self.bind_device(session.meta.get("token") or "", raw,
+                                         name=name, ip=client_ip,
+                                         permissions=perms)
+            except Exception:
+                bound = ""
+            session.meta["device_id"] = bound or self._normalize_device(raw)
+            session.meta["device_bound"] = bool(bound)
+            self._touch_device(session, client_ip)
+        # 同步已连接设备列表里的名字/平台，界面不必等重连
+        for client in self.connected_clients:
+            if client.get("sid") == self._sid_of(session):
+                if name:
+                    client["device"] = name
+                client["platform"] = platform
+                client["version"] = version
+                client["device_id"] = session.meta.get("device_id") or ""
+                break
+        self._notify("device_hello", {
+            "device": session.meta.get("device") or "",
+            "platform": platform, "version": version,
+            "deviceId": session.meta.get("device_id") or "",
+            "permissions": self.device_permissions(session.meta.get("device_id") or ""),
+        })
+        self._send_capabilities(session)
+        return None
+
+    def _sid_of(self, session):
+        for sid, s in self.hub.all():
+            if s is session:
+                return sid
+        return None
+
+    def _handle_clipboard_history(self, msg, session):
+        """``clipboard_history``：带 items 表示并入历史，否则返回最近 N 条。"""
+        if not self._session_allowed(session, "clipboard"):
+            self._deny_capability(session, "clipboard", "该设备未获得剪贴板权限")
+            return None
+        store = self._clipboard_store()
+        if store is None:
+            try:
+                session.send_json({"type": "clipboard_history", "items": [],
+                                   "since": 0, "count": 0})
+            except Exception:
+                pass
+            return None
+        incoming = msg.get("items")
+        if isinstance(incoming, list) and incoming:
+            try:
+                merged = store.merge_remote(incoming)
+            except Exception:
+                merged = 0
+            if merged:
+                self._notify("clipboard_sync", {"count": merged})
+        try:
+            limit = int(msg.get("limit") or 50)
+        except (TypeError, ValueError):
+            limit = 50
+        limit = max(1, min(200, limit))
+        payload = store.sync_payload(limit)
+        try:
+            since = float(msg.get("since") or 0)
+        except (TypeError, ValueError):
+            since = 0.0
+        if since > 0:
+            payload["items"] = [i for i in payload["items"]
+                                if float(i.get("time") or 0) > since]
+            payload["since"] = since
+            payload["count"] = len(payload["items"])
+        try:
+            session.send_json(payload)
+        except Exception:
+            pass
+        return None
+
+    def _handle_clipboard_pin(self, msg, session):
+        """``clipboard_pin``：置顶/取消置顶某条历史。"""
+        if not self._session_allowed(session, "clipboard"):
+            self._deny_capability(session, "clipboard", "该设备未获得剪贴板权限")
+            return None
+        store = self._clipboard_store()
+        item_id = str(msg.get("id") or msg.get("itemId") or "")
+        pinned = bool(msg.get("pinned", True))
+        ok = False
+        if store is not None and item_id:
+            try:
+                ok = bool(store.pin(item_id, pinned))
+            except Exception:
+                ok = False
+        try:
+            session.send_json({"type": "clipboard_pin", "ok": ok,
+                               "id": item_id, "pinned": pinned})
+        except Exception:
+            pass
+        return None
+
+    def _handle_notification_reply(self, msg, session):
+        """手机侧回执/文本回复：记录到通知中心，供电脑端时间线展示。"""
+        center = self._notification_store()
+        nid = str(msg.get("notificationId") or msg.get("id") or "")
+        text = str(msg.get("text") or "")
+        ok = False
+        if center is not None and nid:
+            try:
+                ok = bool(center.mark_replied(nid, text))
+            except Exception:
+                ok = False
+        self._notify("notification_reply", {"notificationId": nid,
+                                            "device": session.meta.get("device") or "",
+                                            "ok": ok})
+        return None
+
+    def _handle_capability_update(self, msg, session):
+        """``capability_update``：手机上报权限变更（例如用户在手机上撤回授权）。"""
+        perms = msg.get("permissions")
+        if not isinstance(perms, dict):
+            return None
+        device_id = self._session_device_id(session) or str(msg.get("deviceId") or "")
+        store = self._trust()
+        if store is not None and device_id:
+            try:
+                store.set_permissions(device_id, perms)
+            except Exception:
+                pass
+        session.meta["permissions"] = dict(perms)
+        self._notify("capability_update", {"deviceId": device_id,
+                                           "permissions": dict(perms)})
+        return None
+
     def _handle_message(self, msg, session):
         """处理手机发来的消息"""
         mtype = msg.get("type")
 
+        # 协议契约校验：只拦截已知类型，未知/旧类型保持忽略以兼容旧客户端
+        try:
+            import hs_protocol
+            if mtype in hs_protocol.MESSAGE_TYPES:
+                errors = hs_protocol.validate_message(msg)
+                if errors:
+                    try:
+                        import hs_log
+                        hs_log.get_logger().warning(
+                            "丢弃不合规消息 %s: %s", mtype, "; ".join(errors[:3]))
+                    except Exception:
+                        pass
+                    return
+        except Exception:
+            pass
+
         if mtype == "ping":
+            self._update_client_meta(session, msg)
+            self._touch_device(session)
             session.send_json({"type": "pong"})
             return
 
         if mtype == "sheet_hello":
             return
 
+        if mtype == "device_hello":
+            self._handle_device_hello(msg, session)
+            return
+
+        if mtype == "clipboard_history":
+            self._handle_clipboard_history(msg, session)
+            return
+
+        if mtype == "clipboard_pin":
+            self._handle_clipboard_pin(msg, session)
+            return
+
+        if mtype == "notification_reply":
+            self._handle_notification_reply(msg, session)
+            return
+
+        if mtype == "capability_update":
+            self._handle_capability_update(msg, session)
+            return
+
         if mtype == "clipboard":
             text = msg.get("text")
             if not text:
+                return
+            if not self._session_allowed(session, "clipboard"):
+                self._deny_capability(session, "clipboard", "该设备未获得剪贴板权限")
                 return
             self._apply_clipboard_from_phone(text, session)
             return
@@ -938,6 +2059,9 @@ class LinkService:
             text = (msg.get("text") or "").strip()
             if not text:
                 return
+            if not self._session_allowed(session, "files"):
+                self._deny_capability(session, "files", "该设备未获得文件与文字权限")
+                return
             device = session.meta.get("device") or "手机"
             item = {
                 "text": text,
@@ -945,12 +2069,18 @@ class LinkService:
                 "ts": time.time(),
                 "from": "phone",
                 "device": device,
+                # 手机把「文字 + 附件」放在同一个请求里时，这个 group 让
+                # 电脑端把两者折叠成一条消息
+                "group": str(msg.get("group") or "").strip()[:64],
             }
             eng = self.engine
             if eng is not None:
-                eng.received_texts.append(item)
-                if len(eng.received_texts) > 200:
-                    eng.received_texts = eng.received_texts[-200:]
+                if hasattr(eng, "record_received_text"):
+                    eng.record_received_text(item)
+                else:
+                    eng.received_texts.append(item)
+                    if len(eng.received_texts) > 200:
+                        eng.received_texts = eng.received_texts[-200:]
             self._notify("text", item)
             # 转发给其它手机：手机之间也能互相发消息
             self.push_peer_text(text, device,
@@ -958,53 +2088,114 @@ class LinkService:
             session.send_json({"type": "text_ack", "ok": True})
             return
 
+        if mtype == "bt_file":
+            if not self._session_allowed(session, "files"):
+                self._receive_bt_file(msg, session, allowed=False)
+                return
+            self._receive_bt_file(msg, session)
+            return
+
         if mtype == "bye":
             # 手机端主动退出：立刻结束会话，避免"已退出还收到消息"
             return "close"
 
         if mtype == "notification":
+            if not self._session_allowed(session, "notifications"):
+                self._deny_capability(session, "notifications",
+                                      "该设备未获得通知同步权限")
+                return
             item = {
                 "app": msg.get("app", ""),
                 "title": msg.get("title", ""),
                 "text": msg.get("text", ""),
                 "time": datetime.now().strftime("%H:%M:%S"),
                 "raw_ts": msg.get("ts", 0),
+                "device": session.meta.get("device") or "",
             }
             self.notifications.append(item)
             if len(self.notifications) > 300:
                 self.notifications = self.notifications[-300:]
+            center = self._notification_store()
+            if center is not None:
+                try:
+                    stored = center.add({
+                        "notificationId": msg.get("notificationId") or msg.get("id"),
+                        "app": item["app"], "title": item["title"],
+                        "text": item["text"], "device": item["device"],
+                        "ts": msg.get("ts") or 0,
+                    })
+                    if stored:
+                        item["id"] = stored.get("id")
+                except Exception:
+                    pass
             self._notify("notification", item)
             return
 
         # ---------- 手机麦克风 ----------
         if mtype == "mic_start":
+            if not self._session_allowed(session, "mic"):
+                self._deny_capability(session, "mic", "该设备未获得麦克风权限")
+                session.send_json({"type": "mic_ack", "ok": False,
+                                   "error": "该设备未获得麦克风权限"})
+                return
             if self.mic is None:
                 session.send_json({"type": "mic_ack", "ok": False,
                                    "error": "PC 端音频模块不可用"})
                 return
-            # 多台手机同时连时，麦克风只能被一台占用
-            if self.mic.is_active() and session is not self._mic_owner:
+            # 已经批准过（手机重连或重发 mic_start）：直接回成功，
+            # 不再重复弹确认框，否则每次重连都要用户点一次。
+            key = self._mic_device_key(session)
+            active_owner = self._mic_owner if self.mic.is_active() else None
+            if active_owner is not None and active_owner is not session:
+                # 同一台手机断线重连：转播所有权交给新连接，不重复弹窗
+                if key and self._mic_device_key(active_owner) == key:
+                    try:
+                        active_owner.meta["mic"] = False
+                    except Exception:
+                        pass
+                    self._mic_owner = session
+                    session.meta["mic"] = True
+                    session.send_json({
+                        "type": "mic_ack", "ok": True,
+                        "rate": msg.get("rate", 16000),
+                        "channels": msg.get("channels", 1),
+                        "bits": msg.get("bits", 16),
+                        "playing": bool(self.mic.session
+                                        and self.mic.session.playing),
+                        "message": "麦克风已恢复",
+                    })
+                    return
+                # 另一台手机正在占用：直接回绝，不必再弹确认框
                 session.send_json({
                     "type": "mic_ack", "ok": False,
-                    "error": "电脑的麦克风正被另一台手机使用，请先在那边停止",
                     "message": "麦克风已被其它设备占用",
                 })
                 return
-            rate = int(msg.get("rate", 16000))
-            channels = int(msg.get("channels", 1))
-            bits = int(msg.get("bits", 16))
-            ok, text = self.mic.start(rate=rate, channels=channels, bits=bits)
-            if ok:
+            if active_owner is session:
                 session.meta["mic"] = True
-                self._mic_owner = session
-            # 告诉手机：可以用指定格式开始推 PCM 了
+                session.send_json({
+                    "type": "mic_ack", "ok": True,
+                    "rate": msg.get("rate", 16000),
+                    "channels": msg.get("channels", 1),
+                    "bits": msg.get("bits", 16),
+                    "playing": bool(self.mic.session and self.mic.session.playing),
+                    "message": "麦克风已开启",
+                })
+                return
+            # 这台手机在本次运行里已经同意过：直接开启，不再弹窗
+            if key and key in self._mic_trusted:
+                self._activate_mic(session, msg.get("rate", 16000),
+                                   msg.get("channels", 1), msg.get("bits", 16))
+                return
+            # PC 端二次确认：先登记请求，不立即打开声卡
+            rid = self.request_mic(
+                session, msg.get("rate", 16000), msg.get("channels", 1),
+                msg.get("bits", 16))
             session.send_json({
-                "type": "mic_ack", "ok": bool(ok),
-                "rate": rate, "channels": channels, "bits": bits,
-                "playing": bool(self.mic.session and self.mic.session.playing),
-                "message": text,
+                "type": "mic_ack", "ok": False, "pending": True,
+                "requestId": rid,
+                "message": "等待电脑端用户确认是否开启麦克风转播",
             })
-            self._notify("mic", {"state": "start", "ok": ok, "message": text})
             return
 
         if mtype == "mic_stop":
@@ -1021,10 +2212,73 @@ class LinkService:
             self._notify("mic", {"state": "stop", "ok": ok, "message": text})
             return
 
+    def _receive_bt_file(self, msg, session, allowed=True):
+        """手机通过蓝牙通道发来的小文件：解码后落盘，并同步到会话流"""
+        if not allowed:
+            session.send_json({"type": "bt_file_ack", "ok": False,
+                               "error": "该设备未获得文件传输权限"})
+            return
+        if self.engine is None:
+            session.send_json({"type": "bt_file_ack", "ok": False,
+                               "error": "电脑端文件服务不可用"})
+            return
+        try:
+            raw = base64.b64decode(msg.get("data") or "")
+        except Exception:
+            session.send_json({"type": "bt_file_ack", "ok": False,
+                               "error": "文件数据损坏"})
+            return
+        if not raw or len(raw) > 2 * 1024 * 1024:
+            session.send_json({"type": "bt_file_ack", "ok": False,
+                               "error": "蓝牙通道仅支持 2 MB 以内的文件"})
+            return
+        try:
+            from file_transfer import safe_filename
+            name = safe_filename(msg.get("name") or "蓝牙文件")
+            os.makedirs(self.engine.save_dir, exist_ok=True)
+            target = hs_netguard.unique_target(self.engine.save_dir, name)
+            name = os.path.basename(target)
+            with open(target, "wb") as f:
+                f.write(raw)
+        except Exception as e:
+            session.send_json({"type": "bt_file_ack", "ok": False,
+                               "error": "保存失败：%s" % e})
+            return
+
+        device = session.meta.get("device") or "手机"
+        with self.engine._lock:
+            self.engine.received_files.append({
+                "name": name,
+                "size": len(raw),
+                "time": datetime.now().strftime("%m-%d %H:%M:%S"),
+                "ts": time.time(),
+                "device": device,
+                "path": target,
+            })
+        try:
+            self.engine._notify()
+        except Exception:
+            pass
+        session.send_json({"type": "bt_file_ack", "ok": True,
+                           "name": name, "size": len(raw)})
+        # 让 Wi-Fi 上的其它手机也能看到（蓝牙会话拿不到 HTTP 下载，不重复推）
+        try:
+            self.push_file(name, len(raw), from_device=device,
+                           exclude_token=session.meta.get("token", ""))
+        except Exception:
+            pass
+
     def _apply_clipboard_from_phone(self, text, session=None):
         """把手机剪贴板写入电脑，并防止回环"""
         if not self.clipboard_sync_enabled:
             return
+        device = ""
+        if session is not None:
+            try:
+                device = session.meta.get("device") or ""
+            except Exception:
+                device = ""
+        self._record_clipboard(text, "phone", device)
         if text == self._last_seen:
             return
         self._last_from_phone = text
@@ -1040,6 +2294,16 @@ class LinkService:
         if len(self.clipboard_log) > 200:
             self.clipboard_log = self.clipboard_log[-200:]
         self._notify("clipboard", item)
+
+    def _record_clipboard(self, text, direction, device=""):
+        """把一条剪贴板内容写进历史（失败只降级，不影响实时同步）。"""
+        store = self._clipboard_store()
+        if store is None or not text:
+            return {}
+        try:
+            return store.add(text, direction, device)
+        except Exception:
+            return {}
 
     # ---------- 剪贴板监听 ----------
 
@@ -1081,6 +2345,7 @@ class LinkService:
                                 "type": "clipboard",
                                 "text": cur,
                             })
+                            self._record_clipboard(cur, "pc")
                             item = {
                                 "dir": "电脑→手机",
                                 "ok": True,
@@ -1099,6 +2364,7 @@ class LinkService:
         """桌面端主动把内容推到手机"""
         if not text:
             return False, "内容为空"
+        self._record_clipboard(text, "pc")
         self._last_seen = text
         n = self.hub.broadcast({"type": "clipboard", "text": text})
         if n == 0:
@@ -1115,19 +2381,28 @@ class LinkService:
         self._notify("clipboard", item)
         return True, f"已推送到 {n} 台设备"
 
-    def push_text(self, text):
-        """把电脑发出的文字实时推给手机（App 端直接进「文字」列表）"""
+    def push_text(self, text, to_token=None, group="", device="电脑",
+                  to_device=""):
+        """把电脑发出的文字实时推给手机；to_device 指定单台手机。"""
         if not text:
             return 0
-        return self.hub.broadcast({
+        payload = {
             "type": "text",
             "text": text,
             "from": "pc",
+            "device": device or "电脑",
+            "group": group or "",
             "ts": int(time.time() * 1000),
-        })
+        }
+        if to_token:
+            return 1 if self._send_to_token(to_token, payload) else 0
+        if to_device:
+            return 1 if self._send_to_device(to_device, payload) else 0
+        return self.hub.broadcast(payload)
 
-    def push_file(self, name, size=0, from_device="", exclude_token=""):
-        """文件已放进共享目录，通知其它手机（exclude_token 用于排除上传者自己）"""
+    def push_file(self, name, size=0, from_device="", exclude_token="",
+                  to_token=None, group="", to_device=""):
+        """文件已放进共享目录，通知手机；to_device/to_token 指定单台手机。"""
         if not name:
             return 0
         payload = {
@@ -1136,9 +2411,40 @@ class LinkService:
             "size": int(size or 0),
             "from": "peer" if from_device else "pc",
             "device": from_device or "",
+            "group": group or "",
+            "to_device": to_device or "",
             "ts": int(time.time() * 1000),
         }
-        return self._broadcast_excluding_token(payload, exclude_token)
+        if to_token:
+            return 1 if self._send_to_token(to_token, payload) else 0
+        if to_device:
+            return 1 if self._send_to_device(to_device, payload) else 0
+        return self._broadcast_excluding_token(payload, exclude_token,
+                                               skip_bt=True)
+
+    def _send_to_token(self, token, payload):
+        """只发给配对 token 对应的那台手机（多手机时不进入公共频道）"""
+        token = str(token or "")
+        if not token:
+            return False
+        for _sid, s in self.hub.all():
+            if s.closed:
+                continue
+            if s.meta.get("token") == token:
+                return bool(s.send_json(payload))
+        return False
+
+    def _send_to_device(self, device, payload):
+        """按手机名定向发送；多台同名时只发第一台在线设备。"""
+        device = str(device or "")
+        if not device:
+            return False
+        for _sid, s in self.hub.all():
+            if s.closed:
+                continue
+            if s.meta.get("device") == device:
+                return bool(s.send_json(payload))
+        return False
 
     def push_peer_text(self, text, device="", exclude_token=""):
         """把某台手机发的文字转发给其它手机（手机之间互发）"""
@@ -1152,11 +2458,13 @@ class LinkService:
             "ts": int(time.time() * 1000),
         }, exclude_token)
 
-    def _broadcast_excluding_token(self, payload, token):
+    def _broadcast_excluding_token(self, payload, token, skip_bt=False):
         n = 0
         for _sid, s in self.hub.all():
             if s.closed:
                 continue
+            if skip_bt and s.meta.get("transport") == "bt":
+                continue          # 蓝牙手机拿不到 HTTP 文件，改走 bt_file
             if token and s.meta.get("token") == token:
                 continue          # 不回发给发送者自己
             if s.send_json(payload):
@@ -1169,6 +2477,84 @@ class LinkService:
             if s_sid == sid and not s.closed:
                 return bool(s.send_json(payload))
         return False
+
+    # ---------- v3：通知回复 / 能力下发 ----------
+
+    def send_notification_reply(self, notification_id, text):
+        """PC→手机：把用户在电脑上输入的回复发回手机（Android 用 RemoteInput 回填）。
+
+        返回 ``(ok, message)``；没有可用设备时返回 False，界面据此回退为"复制文本"。
+        """
+        center = self._notification_store()
+        if center is None:
+            return False, "通知中心不可用，请直接复制文本发送"
+        try:
+            payload = center.build_reply(notification_id, text)
+        except Exception as exc:
+            return False, "构造回复失败：%s" % exc
+        if not payload.get("ok"):
+            return False, payload.get("reason") or "回复内容无效"
+        sent = 0
+        for _sid, s in self.hub.all():
+            if s.closed:
+                continue
+            try:
+                if not self._session_allowed(s, "notifications"):
+                    continue
+                if s.send_json(payload):
+                    sent += 1
+            except Exception:
+                continue
+        if sent == 0:
+            return False, "没有已连接且允许通知的设备，可复制文本手动发送"
+        self._notify("notification_reply", {"notificationId": notification_id,
+                                            "text": payload.get("text"),
+                                            "count": sent})
+        return True, "已发送到 %d 台设备" % sent
+
+    def send_capability_update(self, device_id="", permissions=None, denied=None):
+        """把能力变化推给手机；``device_id`` 为空时广播给所有会话。"""
+        target = self._normalize_device(device_id)
+        perms = permissions if isinstance(permissions, dict) else \
+            (self.device_permissions(target) if target else {})
+        payload = {
+            "type": "capability_update",
+            "deviceId": target,
+            "permissions": perms or {},
+            "denied": list(denied or []),
+        }
+        sent = 0
+        for _sid, s in self.hub.all():
+            if s.closed:
+                continue
+            try:
+                if target and self._session_device_id(s) not in ("", target):
+                    continue
+                if s.send_json(payload):
+                    sent += 1
+            except Exception:
+                continue
+        return sent
+
+    def clipboard_history_payload(self, limit=50):
+        """供界面/HTTP 复用：最近 N 条剪贴板历史。"""
+        store = self._clipboard_store()
+        if store is None:
+            return {"type": "clipboard_history", "items": [], "since": 0, "count": 0}
+        try:
+            return store.sync_payload(limit)
+        except Exception:
+            return {"type": "clipboard_history", "items": [], "since": 0, "count": 0}
+
+    def notification_list(self, limit=100):
+        """供界面复用：通知中心列表（不可用时退回内存缓冲区）。"""
+        center = self._notification_store()
+        if center is None:
+            return self.recent_notifications(limit)
+        try:
+            return center.list(limit)
+        except Exception:
+            return self.recent_notifications(limit)
 
     def kick_session(self, sid):
         """从电脑端强制断开某台设备"""
@@ -1204,21 +2590,32 @@ class LinkService:
             return True
         return False
 
+    def _clear_mic_trust(self):
+        """吊销设备后清空麦克风免确认记录，重新配对必须再次确认。"""
+        if self._mic_trusted:
+            self._mic_trusted.clear()
+            self._save_mic_trust()
+
     def revoke_paired(self, token_id):
         """从「已配对设备」里移除一条，并踢掉使用该 token 的在线连接"""
         token = self.pairing.revoke_by_prefix(token_id)
         if not token:
             return False, "该配对记录已不存在"
+        self._clear_mic_trust()
         for sid, s in list(self.hub.all()):
             if s.meta.get("token") == token:
                 self.kick_session(sid)
         return True, "已移除该设备"
 
     def revoke_all_paired(self):
-        """移除全部配对设备，并断开所有在线连接"""
-        self.pairing.revoke_all()
-        for sid, _s in list(self.hub.all()):
-            self.kick_session(sid)
+        """移除全部配对设备，并立即断开所有在线通道（含蓝牙）"""
+        self.pairing.revoke_all()      # 回调里同步关闭所有 WS/BS 会话
+        self._clear_mic_trust()
+        if self.bluetooth is not None:
+            try:
+                self.bluetooth.revoke_all()
+            except Exception:
+                pass
         return True, "已移除全部配对设备"
 
     # ---------- 状态 ----------
@@ -1229,10 +2626,11 @@ class LinkService:
             "discovery": self.discovery.is_running(),
             "clients": self.hub.count(),
             "devices": list(self.connected_clients),
-            "pair_code": self.pairing.code,
+            "pair_code": self.get_pair_code(),
             "paired": self.pairing.paired_devices(),
             "clipboard_sync": self.clipboard_sync_enabled,
             "notifications": len(self.notifications),
+            "bluetooth": self.bluetooth_status(),
         }
 
     def recent_notifications(self, limit=50):

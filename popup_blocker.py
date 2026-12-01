@@ -30,6 +30,38 @@ EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPAR
 
 WM_CLOSE = 0x0010
 
+
+def _declare(fn, argtypes, restype):
+    """A13：所有 ctypes 调用都必须声明 argtypes/restype。
+
+    64 位下 HWND/HANDLE 是 64 位，默认按 int 传参会截断，导致关窗失效。
+    """
+    try:
+        fn.argtypes = argtypes
+        fn.restype = restype
+    except Exception:
+        pass
+
+
+_declare(_user32.GetWindowTextLengthW, [wintypes.HWND], ctypes.c_int)
+_declare(_user32.GetWindowTextW,
+         [wintypes.HWND, wintypes.LPCWSTR, ctypes.c_int], ctypes.c_int)
+_declare(_user32.GetClassNameW,
+         [wintypes.HWND, wintypes.LPCWSTR, ctypes.c_int], ctypes.c_int)
+_declare(_user32.GetWindowThreadProcessId,
+         [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD)
+_declare(_user32.IsWindowVisible, [wintypes.HWND], wintypes.BOOL)
+_declare(_user32.EnumWindows, [EnumWindowsProc, wintypes.LPARAM], wintypes.BOOL)
+_declare(_user32.PostMessageW,
+         [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM],
+         wintypes.BOOL)
+_declare(_kernel32.OpenProcess,
+         [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE)
+_declare(_kernel32.QueryFullProcessImageNameW,
+         [wintypes.HANDLE, wintypes.DWORD, wintypes.LPCWSTR,
+          ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL)
+_declare(_kernel32.CloseHandle, [wintypes.HANDLE], wintypes.BOOL)
+
 # 默认规则：仅示例，默认全部禁用，避免误伤
 DEFAULT_RULES = [
     {"keyword": "今日热点", "match": "title", "enabled": False,
