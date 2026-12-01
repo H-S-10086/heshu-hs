@@ -93,16 +93,37 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { "${{ github.ref_name }}" }
-          $assets = @()
-          $assets += Get-ChildItem -Path installer_output -Filter *.exe -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
-          $assets += Get-ChildItem -Path android -Filter *.apk -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
-          $assets += (Resolve-Path "sbom.cdx.json").Path
-          $assets += (Resolve-Path "SHA256SUMS").Path
-          $assets += (Get-ChildItem -Path . -Filter "RELEASE_MANIFEST-*.json" | ForEach-Object { $_.FullName })
-          if ($assets.Count -lt 4) { throw "产物不完整（安装包/APK/SBOM/校验和），当前 $($assets.Count) 个" }
-          gh release view $tag --json tagName 2>$null | Out-Null
+          $ver = $tag -replace '^v', ''
+
+          # gh 在 Windows 上会把含中文的文件名参数剥成 ASCII（合枢HS.apk -> HS.apk），
+          # 因此先用 ASCII 暂存名复制一份再上传；文件内容不变。
+          $stage = Join-Path $PWD "release_assets"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory $stage | Out-Null
+
+          $setup = Get-ChildItem -Path installer_output -Filter *.exe | Select-Object -First 1
+          $apk = Get-ChildItem -Path android -Filter *.apk | Select-Object -First 1
+          if (-not $setup) { throw "找不到 Windows 安装包（installer_output/*.exe）" }
+          if (-not $apk) { throw "找不到 Android APK（android/*.apk）" }
+          Copy-Item $setup.FullName (Join-Path $stage "heshu-hs-$ver-windows-setup.exe")
+          Copy-Item $apk.FullName (Join-Path $stage "heshu-hs-$ver-android.apk")
+          Copy-Item "sbom.cdx.json" $stage
+          Copy-Item "RELEASE_MANIFEST-*.json" $stage
+
+          # 校验和用暂存区里的 ASCII 文件名重新生成，保证下载后可对照验证
+          Get-ChildItem $stage -File | Where-Object { $_.Name -ne "SHA256SUMS" } |
+            Sort-Object Name |
+            ForEach-Object {
+              $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+              "{0}  {1}" -f $h, $_.Name
+            } | Set-Content (Join-Path $stage "SHA256SUMS") -Encoding ascii
+
+          $assets = @(Get-ChildItem $stage -File | ForEach-Object { $_.FullName })
+          if ($assets.Count -lt 5) { throw "产物不完整（安装包/APK/SBOM/校验和/清单），当前 $($assets.Count) 个" }
+
+          # 已存在同名 Release 时先删除再重建，避免残留旧附件（tag 保留）
+          gh release view $tag 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $assets --clobber
-          } else {
-            gh release create $tag $assets --title "合枢 HS $tag" --generate-notes --verify-tag
+            gh release delete $tag --yes
           }
+          gh release create $tag $assets --title "合枢 HS $tag" --generate-notes --verify-tag
