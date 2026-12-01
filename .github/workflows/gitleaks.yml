@@ -36,12 +36,14 @@ jobs:
           GITLEAKS_CONFIG: .github/gitleaks.toml
 
       # 本仓库特有的额外规则：签名材料绝不允许入库。
-      # gitleaks 默认规则覆盖通用密钥，这里补上本项目最容易误提交的几类。
+      # 例外：android/keystore/heshu-dev.jks 是项目公开的固定开发密钥（口令也公开），
+      # 用来保证任何 clone 构建出的 APK 签名一致、可覆盖安装；它不是发布密钥。
       - name: 检查签名材料是否被提交
         shell: bash
         run: |
           set -e
-          bad=$(git ls-files | grep -Ei '\.(keystore|jks|p12|pfx|pem|key)$' || true)
+          bad=$(git ls-files | grep -Ei '\.(keystore|jks|p12|pfx|pem|key)$' \
+                | grep -v '^android/keystore/heshu-dev\.jks$' || true)
           if [ -n "$bad" ]; then
             echo "::error::发现签名材料被纳入版本控制："
             echo "$bad"
@@ -53,4 +55,4 @@ jobs:
             echo "$bad"
             exit 1
           fi
-          echo "未发现签名材料或口令文件。"
+          echo "未发现签名材料或口令文件（公开开发密钥 heshu-dev.jks 除外）。"
