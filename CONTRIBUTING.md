@@ -16,7 +16,6 @@
   附版本号（`3.0.0 / 3.0.0`）、系统版本、复现步骤与导出日志。
 - 需求建议用 [功能模板](.github/ISSUE_TEMPLATE/feature_request.yml)，
   说明**使用场景**而不是只给结论（"我想要一个清理按钮"不如"我在 XX 场景下需要…"）。
-- 路线图相关请先看 [ROADMAP.md](ROADMAP.md)，用 `roadmap` 标签讨论。
 - **安全问题不要公开提 Issue**，按 [SECURITY.md](SECURITY.md) 私下报告。
 
 ---
@@ -204,7 +203,7 @@ python tools/release.py        # 跑测试 + 打包 + SHA256SUMS + 发布清单
 python tools/gen_sbom.py       # CycloneDX SBOM
 ```
 
-签名、商店提交、Release Notes 撰写仍需人工完成。
+签名、Release Notes 撰写仍需人工完成。
 
 ---
 

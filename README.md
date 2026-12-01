@@ -22,7 +22,6 @@
 - [安装](#安装)
 - [安全承诺](#安全承诺)
 - [架构](#架构)
-- [路线图](#路线图)
 - [参与贡献](#参与贡献)
 - [升级与兼容性](#升级与兼容性)
 - [许可证](#许可证)
@@ -60,8 +59,8 @@
 ## 为什么开源
 
 清理软件权限高、行为难验证。开源让删除逻辑可逐行审计、零遥测可直接 `grep` 验证；
-如果维护者跑偏，Apache-2.0 也允许社区分叉带走代码。决策规则与"不做什么"见
-[GOVERNANCE.md](GOVERNANCE.md) 与 [ROADMAP.md](ROADMAP.md)。
+如果维护者跑偏，Apache-2.0 也允许社区分叉带走代码。治理规则见
+[GOVERNANCE.md](GOVERNANCE.md)。
 
 ---
 
@@ -95,10 +94,7 @@
 
 ## 安装
 
-> Microsoft Store / winget / Scoop 渠道仍在准备中，清单未生效，**请勿照抄命令**；
-> 进度见 [ROADMAP.md](ROADMAP.md)。当前可用方式如下。
-
-### 方式一：GitHub Releases（手动）
+仅通过 **GitHub Releases** 分发。
 
 1. 打开 [Releases](https://github.com/H-S-10086/heshu-hs/releases/latest)，
    下载 `heshu-hs-<版本>-windows-setup.exe`、`heshu-hs-<版本>-android.apk`
@@ -117,29 +113,7 @@
 5. 手机与电脑连同一 Wi-Fi：电脑「🔗 设备协同」→「开启全部服务」，手机 App 点
    「📷 扫码连接电脑」扫二维码，或在「自动发现」里选中电脑。同一局域网免访问码。
 
-### 方式二：免安装（拷贝整个程序文件夹）
-
-```powershell
-# 从安装目录或源码构建产物中拷贝整个 合枢HS 文件夹（含 _internal），不要只拷 exe
-.\合枢HS\合枢HS.exe
-```
-
-双击即可运行，适合放 U 盘。注意两点：
-
-- **配置仍写在 `%LOCALAPPDATA%\HeShuHS`**（不是程序目录），这样换目录或升级都不会丢配置；
-- 不会注册右键菜单、不会创建计划任务，其余功能与安装版一致；
-- 手机互联需要放行防火墙：首次运行时 Windows 询问请选"允许专用网络"，或手动为
-  `合枢HS.exe` 放行 TCP/UDP 入站（安装版会自动写入规则）。
-
-### 从源码运行
-
-```powershell
-git clone https://github.com/H-S-10086/heshu-hs.git
-cd heshu-hs
-python main.py            # 仅需 Python 3.10+，零第三方运行时依赖
-```
-
-构建与打包见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+> 开发与源码构建见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ---
 
@@ -236,16 +210,6 @@ flowchart TB
 
 ---
 
-## 路线图
-
-| 阶段 | 主题 | 亮点 | 状态 |
-| --- | --- | --- | --- |
-| 3.0 | 把地基补完 | 撤销时间线、影响模拟、设备信任、规则包导入（验签）、空间洞察、连续体验、设置中心、SBOM/CodeQL | ✅ 已交付 |
-| 3.1 | 从能用到好用 | 商店上架、F-Droid、更多语言、Authenticode 签名 | 进行中 |
-| 3.2 | 可运营 | 审计导出、远程管理、SLA | 规划 |
-| 4.0 | 生态 | 插件 API、插件市场、v4 协议提案、TLS/证书固定 | 规划 |
-
-完整版（含 Non-goals 与状态标记）见 [ROADMAP.md](ROADMAP.md)。
 文档站：[https://h-s-10086.github.io/heshu-hs/](https://h-s-10086.github.io/heshu-hs/)
 （源文件在 `docs/`，本地预览 `mkdocs serve`）。
 

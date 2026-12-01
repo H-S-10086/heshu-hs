@@ -45,7 +45,6 @@ nav:
       - "ADR-0001 开源许可证": adr/0001-open-source-license.md
       - "ADR-0002 自研加密": adr/0002-custom-crypto.md
       - "ADR-0004 下架旧版本": adr/0004-withdraw-old-releases.md
-  - 路线图: https://github.com/H-S-10086/heshu-hs/blob/main/ROADMAP.md
   - 治理: https://github.com/H-S-10086/heshu-hs/blob/main/GOVERNANCE.md
   - 隐私: https://github.com/H-S-10086/heshu-hs/blob/main/PRIVACY.md
 

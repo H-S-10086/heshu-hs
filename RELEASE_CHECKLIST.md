@@ -4,7 +4,7 @@
 
 > 发版由发布负责人逐项勾选，**任一项未通过不得发布**。
 > 机械步骤尽量交给 `python tools/release.py`，本清单负责它做不了的部分
-> （判断、签名、商店、回滚预案）。
+> （判断、签名、回滚预案）。
 
 ---
 
@@ -125,28 +125,7 @@ apksigner verify --print-certs .\android\合枢HS.apk
 
 ---
 
-## 7. 商店与分发渠道
-
-### 7.1 Microsoft Store
-
-- [ ] MSIX/APPX 打包（3.0 首次提交用 EXE 安装包 + Store 包装，后续评估 MSIX）
-- [ ] 商店列表：名称「合枢 HS」、Publisher `H-S-10086`、隐私政策 URL 指向 `PRIVACY.md` 的公开渲染页
-- [ ] 年龄分级、分类（Utilities）、系统要求（Windows 10 1809+ / x64）
-- [ ] 截图 6 张（1280×800）+ 商店图标（300×300、150×150、71×71…）
-- [ ] 提交前确认不含任何广告 SDK、不请求无关权限
-
-### 7.2 winget
-
-- [ ] 生成 `H-S-10086.HeShuHS.yaml`（InstallerType: inno，Scope: user，InstallerSha256 与发布一致）
-- [ ] 本地 `winget install --manifest` 验证通过
-- [ ] 提交 PR 到 `microsoft/winget-pkgs`（首次需 1–2 周审核）
-
-### 7.3 Scoop
-
-- [ ] bucket 中更新 `heshu/hs.json`：version、url、hash
-- [ ] `scoop install heshu/hs` 冒烟通过
-
-### 7.4 GitHub Releases
+## 7. GitHub Releases（唯一分发渠道）
 
 - [ ] Tag：`v3.0.0`（与 `version.py` 一致）
 - [ ] 附件：`heshu-hs-<版本>-windows-setup.exe`、`heshu-hs-<版本>-android.apk`、
@@ -156,19 +135,13 @@ apksigner verify --print-certs .\android\合枢HS.apk
 
 ---
 
-## 8. Android / F-Droid
+## 8. Android 产物检查
 
 - [ ] 包名 `io.heshu.hs`，`targetSdk 34`、`minSdk 24`，仅扫码使用 ZXing core（Apache-2.0）
 - [ ] 主 scheme `heshu://`，保留 `cmlink://` 兼容
 - [ ] `allowBackup=false`
 - [ ] 权限清单只含必需项（INTERNET / 网络状态 / 前台服务 / 通知 / 录音 / 电池优化）
 - [ ] 首次启动的隐私同意页可单独拒绝每一项
-- [ ] F-Droid 专用：
-  - [ ] 提供可复现构建脚本（F-Droid 用自己的 SDK 构建，不接收预编译 APK）
-  - [ ] `build_apk.py` 支持 `--no-sign`（由 F-Droid 签名）
-  - [ ] 元数据 `metadata/io.heshu.hs.yml`：License `Apache-2.0`、SourceCode、IssueTracker
-  - [ ] 移除构建期自动生成密钥的逻辑（F-Droid 环境禁止写入）
-  - [ ] AntiFeatures 声明：无（若保留"非自由网络服务"依赖才需声明）
 - [ ] 自有渠道：APK 签名指纹与上一版一致，`versionCode` 递增
 
 ---
@@ -189,14 +162,10 @@ apksigner verify --print-certs .\android\合枢HS.apk
 | 渠道 | 回滚方式 | 时限 |
 | --- | --- | --- |
 | GitHub Releases | 撤销 `Latest` 标记 + 发布 `3.0.1` 修复版；**不删除**旧 tag | 立即 |
-| winget | 提交版本回退 PR（或直接移除该版本清单） | 1–3 天 |
-| Scoop | bucket 回退 `version`/`url`/`hash` | 小时级 |
-| Microsoft Store | 提交新版本覆盖（Store 不支持回退到旧版本号） | 1–3 天 |
-| F-Droid | 提交新 build；旧版本保留可下载 | 数天 |
 
 ### 9.3 密钥丢失 / 泄露预案
 
-- **泄露**：立即吊销证书、发布安全公告、所有平台下架受影响版本、发布新签名的新版本。
+- **泄露**：立即吊销证书、发布安全公告、下架 GitHub Release 中受影响资产、发布新签名的新版本。
 - **Android 签名密钥丢失**：**无法覆盖升级**（包名+签名是应用身份）。处置：
   1. 用新密钥发布（同包名会因签名不符无法安装）；
   2. 或改用新包名 `io.heshu.hs2`，在旧版内置"迁移到新版"提示；
@@ -206,14 +175,14 @@ apksigner verify --print-certs .\android\合枢HS.apk
 ### 9.4 严重缺陷回滚
 
 - P0（数据丢失 / 未授权访问）：**7 天内**发补丁版（尽力而为）；同时在各渠道标注"请勿使用 3.0.0"。
-- 已发布的 Release **不删除**，只标记为 `Pre-release` 或在描述顶部加警示。
+- 已发布的 Release **原则上不删除**，只标记为 `Pre-release` 或在描述顶部加警示；
+  涉及商标/供应链风险时按 [ADR-0004](docs/adr/0004-withdraw-old-releases.md) 下架资产。
 
 ---
 
 ## 10. 发布后 24 小时
 
 - [ ] 监控 Issue / Discussions 的首批反馈
-- [ ] 检查 winget / Scoop / Store 的安装成功率（若有数据）
 - [ ] 确认 README 首页版本行与 Release 一致（缓存可能导致不一致，必要时提 PR 修正）
 - [ ] 在 `CHANGELOG.md` 顶部补 `[3.0.0]` 的实际发布日期（若与计划不同）
 - [ ] 归档本次 `RELEASE_MANIFEST-3.0.0.json` 到发布记录目录

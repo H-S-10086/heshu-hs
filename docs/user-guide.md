@@ -12,10 +12,7 @@
 
 | 方式 | 命令 / 操作 | 适用 |
 | --- | --- | --- |
-| 安装包 | 双击 `heshu-hs-<版本>-windows-setup.exe` | 大多数用户 |
-| winget | `winget install H-S-10086.HeShuHS` | 习惯命令行 |
-| Scoop | `scoop install heshu/hs` | 开发者 |
-| 免安装 | 拷贝整个 `合枢HS` 文件夹（含 `_internal`）后运行其中的 `合枢HS.exe` | U 盘 / 不写系统位置 |
+| 安装包 | 从 [GitHub Releases](https://github.com/H-S-10086/heshu-hs/releases/latest) 下载 `heshu-hs-<版本>-windows-setup.exe` 后双击安装 | 所有用户 |
 
 安装器需要管理员权限（写入 Program Files），默认装到 `%ProgramFiles%\合枢HS`；
 程序启动时通过 UAC 请求管理员权限，以保证系统级功能可用。
@@ -117,9 +114,8 @@ $env:HESHU_QUARANTINE = "1"
 
 隔离区位置：`%LOCALAPPDATA%\HeShuHS\quarantine\<会话ID>\`。
 还原入口：扫描页「撤销上次清理」，或调用 `hs_safety.restore_last()`。
-隔离区的**自动过期（默认 7 天 / 20 GB 配额）由 `hs_undo` 负责**，该模块正在落地
-（见 [路线图](https://github.com/H-S-10086/heshu-hs/blob/main/ROADMAP.md)）。在自动清理生效前，隔离区会持续占用磁盘，
-请在设置页「隔离区 → 清空」手动释放。
+隔离区的**自动过期（默认 7 天 / 20 GB 配额）尚未生效**；在自动清理实现前，
+隔离区会持续占用磁盘，请在设置页「隔离区 → 清空」手动释放。
 
 > 建议：清理重要目录（如 `Downloads`）前先开隔离区；清系统缓存时不必开，
 > 因为那些文件本来就会重建。

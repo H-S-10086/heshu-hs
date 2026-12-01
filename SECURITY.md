@@ -100,7 +100,7 @@ PC 与 Android 必须成对升级：只有 PC 3.0.0 + Android 3.0.0 组合才被
 
 | 渠道 | 包名 | 签名密钥 | 证书 SHA-256 |
 | --- | --- | --- | --- |
-| 官方 Release / 商店 | `io.heshu.hs` | 私有发布密钥（GitHub Actions Secrets + 离线备份，**不入库**） | `B4:1A:F0:BF:FB:84:77:75:90:F1:E5:E0:98:A7:36:91:CE:D2:65:85:9A:2F:A6:94:E5:D9:F2:AE:95:A4:BA:A0` |
+| 官方 Release | `io.heshu.hs` | 私有发布密钥（GitHub Actions Secrets + 离线备份，**不入库**） | `B4:1A:F0:BF:FB:84:77:75:90:F1:E5:E0:98:A7:36:91:CE:D2:65:85:9A:2F:A6:94:E5:D9:F2:AE:95:A4:BA:A0` |
 | 源码自构建 / CI 烟测 | `io.heshu.hs.dev` | 仓库内公开开发密钥 `android/keystore/heshu-dev.jks` | `C9:B5:77:D4:8C:00:7B:35:EA:99:44:29:CA:23:50:A3:7E:6A:64:77:FA:D0:A5:36:97:2B:43:A0:9C:A6:81:E8` |
 
 - 开发包使用 `.dev` 包名，**不能**覆盖安装官方包，官方包也不能覆盖开发包；
@@ -137,7 +137,7 @@ Get-FileHash .\heshu-hs-3.0.0-windows-setup.exe -Algorithm SHA256
   是公开开发密钥，仅用于 `.dev` 包与本地构建，不能用于官方分发。
   `.gitignore` 排除 `*.keystore`、`*.jks`、`*.p12`、`*.pfx`。
 - 可复现构建：源码 zip 由 `tools/build_package.py` 按相对路径排序生成，同输入同输出；
-  APK 因签名时间戳不完全可复现，故 F-Droid 采用独立构建（见路线图）。
+  APK 因签名时间戳不完全可复现。
 
 ## 已知限制（不视为漏洞）
 

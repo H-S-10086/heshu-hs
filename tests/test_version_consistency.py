@@ -67,7 +67,6 @@ REQUIRED_LINKS_IN_README = (
     "TRADEMARK.md",
     "PRIVACY.md",
     "GOVERNANCE.md",
-    "ROADMAP.md",
     "CONTRIBUTING.md",
     "CODE_OF_CONDUCT.md",
     "SECURITY.md",
@@ -239,7 +238,7 @@ class LicenseAndBrandTest(unittest.TestCase):
         self.assertIn("Apache License 2.0", readme, "README 许可证表述不明确")
 
     def test_trademark_and_governance_exist(self):
-        for name in ("TRADEMARK.md", "GOVERNANCE.md", "ROADMAP.md", "PRIVACY.md",
+        for name in ("TRADEMARK.md", "GOVERNANCE.md", "PRIVACY.md",
                      "SECURITY.md", "CONTRIBUTING.md", "CODE_OF_CONDUCT.md",
                      "RELEASE_CHECKLIST.md"):
             self.assertTrue(os.path.isfile(os.path.join(ROOT, name)),
@@ -254,7 +253,7 @@ class LicenseAndBrandTest(unittest.TestCase):
     def test_readme_has_open_source_sections(self):
         readme = _read("README.md")
         for heading in ("为什么开源", "和 CCleaner / 360 有什么不同", "安装",
-                        "安全承诺", "架构", "路线图", "参与贡献", "升级与兼容性"):
+                        "安全承诺", "架构", "参与贡献", "升级与兼容性"):
             self.assertIn(heading, readme, "README 缺少章节：" + heading)
 
     def test_privacy_covers_required_topics(self):
@@ -279,7 +278,7 @@ class DocsStructureTest(unittest.TestCase):
 
     def test_docs_internal_links_resolve(self):
         """检查仓库内相对链接是否指向真实文件（外链与纯锚点跳过）。"""
-        targets = ["README.md", "TRADEMARK.md", "GOVERNANCE.md", "ROADMAP.md",
+        targets = ["README.md", "TRADEMARK.md", "GOVERNANCE.md",
                    "PRIVACY.md", "SECURITY.md", "CONTRIBUTING.md",
                    "RELEASE_CHECKLIST.md", "PROTOCOL_V2_SPEC.md", "CHANGELOG.md"]
         for page in REQUIRED_DOCS:

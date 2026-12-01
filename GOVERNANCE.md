@@ -15,7 +15,7 @@
 | 用户 User | 使用产品 | 提 Issue、参与讨论、提交 PR |
 | 贡献者 Contributor | 有 ≥1 个被合并的 PR | 认领 `good first issue`、参与 RFC 讨论 |
 | 审查者 Reviewer | 由维护者邀请，≥10 个被合并 PR 且持续 3 个月 | 审批 PR、打 `ready-to-merge` 标签 |
-| 维护者 Maintainer | 由现任维护者一致同意 | 合并 PR、发版、管理密钥与商店账号 |
+| 维护者 Maintainer | 由现任维护者一致同意 | 合并 PR、发版、管理密钥与发布渠道 |
 | BDFL（终身仁慈独裁者） | 项目发起人，当前为 [@H-S-10086](https://github.com/H-S-10086) | 对争议提案做最终裁决、持有发布签名密钥 |
 
 **当前状态：BDFL 阶段（1 位维护者）。**
