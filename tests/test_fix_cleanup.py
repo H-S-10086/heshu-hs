@@ -534,10 +534,19 @@ class P2MiscTest(IsolatedEnvTest):
         self.assertFalse(data["restored"])
 
     def test_snapshot_record_and_restore(self):
-        sid = hs_safety.record_original(
-            "other", "unit", 1,
-            restore_command=[sys.executable, "-c", "pass"])
-        ok, msg = hs_safety.restore_original(sid)
+        # 隔离环境把 SystemRoot 指向临时目录，而 Python 3.10 子进程初始化
+        # （bcrypt 随机数）依赖真实 SystemRoot；还原命令要起子解释器，
+        # 所以这一项临时换回宿主值，测完再恢复隔离值。
+        real_root = self.old_env.get("SystemRoot")
+        if real_root:
+            os.environ["SystemRoot"] = real_root
+        try:
+            sid = hs_safety.record_original(
+                "other", "unit", 1,
+                restore_command=[sys.executable, "-c", "pass"])
+            ok, msg = hs_safety.restore_original(sid)
+        finally:
+            os.environ["SystemRoot"] = os.path.join(self.root, "Windows")
         self.assertTrue(ok, msg)
 
     def test_common_cleanup_respects_guard(self):

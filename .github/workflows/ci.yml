@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # Windows runner 默认控制台编码不是 UTF-8；失败用例里的中文断言信息会触发
+  # UnicodeEncodeError，把真正的失败原因掩盖掉。
+  PYTHONUTF8: "1"
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true

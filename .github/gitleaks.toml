@@ -9,6 +9,10 @@ paths = [
   # 固定加密/协议向量，含大量看似随机的 base64/hex
   '''tests/test_fix_crypto\.py''',
   '''tests/test_fix_network\.py''',
+  '''tests/test_hardening\.py''',
+  '''tests/test_product_continuity\.py''',
+  # Android 契约测试里的测试向量（deviceId / token / WebSocket nonce）
+  '''android/tests/.*\.java''',
   # 文档里用占位符演示 token / 二维码字段
   '''docs/.*\.md''',
   '''PROTOCOL_V2_SPEC\.md''',
